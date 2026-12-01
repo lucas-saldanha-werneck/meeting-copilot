@@ -5083,6 +5083,20 @@ class RemoteAI(unittest.TestCase):
         self.settings(REMOTE="docker exec -i copilot-ai claude")
         self.assertEqual(copilot.remote_command(args), ["docker", "exec", "-i", "copilot-ai", "claude", *args])
 
+    def test_ssh_socket_name_fits_with_the_temporary_suffix_ssh_adds(self):
+        # %C = 40 characters, plus ".XXXXXXXXXXXXXXXX" (17) while ssh creates the socket; 103 bytes at most.
+        # This folder gave 111 bytes and ssh stopped with "too long for Unix domain socket" (01/12/2026).
+        old = copilot.S.data_dir
+        try:
+            copilot.S.data_dir = copilot.Path("/Users/lucassaldanha/.local/share/meeting-copilot")
+            p = copilot.ssh_control_path()
+            self.assertTrue(p.startswith("/tmp/"), p)
+            self.assertLessEqual(len(p) - 2 + 40 + 17, copilot.SOCKET_PATH_MAX)
+            copilot.S.data_dir = copilot.Path("/Users/me/.mc")
+            self.assertEqual(copilot.ssh_control_path(), "/Users/me/.mc/ssh-%C")
+        finally:
+            copilot.S.data_dir = old
+
     def test_the_remote_claude_gets_the_same_arguments_through_the_remote_shell(self):
         prompt = "Say it's \"fine\".\nUse $HOME, `whoami` and; nothing else * ?"
         copilot.run_claude(prompt, "hello", "sonnet", schema=copilot.SCHEMA_ASSIST)

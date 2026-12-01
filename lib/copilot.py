@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.19.0"
+__version__ = "0.19.1"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1741,9 +1741,17 @@ SSH_OPTIONS = (("BatchMode", "yes"), ("ConnectTimeout", "5"), ("ServerAliveInter
 
 def ssh_control_path() -> str:
     """The ssh connection-sharing socket: one ssh login is shared by every AI call (a new call costs one round
-    trip, not a new login). A Unix socket path is limited to about 104 bytes, %C adds 40."""
+    trip, not a new login). A Unix socket path holds at most 103 bytes on macOS (104 with the closing NUL;
+    Linux 107). ssh turns %C into 40 characters and, while it creates the socket, adds a temporary
+    ".XXXXXXXXXXXXXXXX" (17 more) to the name: that full name must fit, or ssh stops with "too long for Unix
+    domain socket" (exit 255) and every AI call falls back to this machine."""
     p = str(S.data_dir / "ssh-%C")
-    return p if len(p) + 38 < 100 else os.path.join("/tmp", f"meeting-copilot-{os.getuid()}-%C")
+    if len(p.encode()) - len("%C") + 40 + 17 <= SOCKET_PATH_MAX:
+        return p
+    return os.path.join("/tmp", f"meeting-copilot-{os.getuid()}-%C")
+
+
+SOCKET_PATH_MAX = 103
 
 
 def remote_command(args: list[str], base: list[str] | None = None) -> list[str]:
