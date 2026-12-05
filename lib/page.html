@@ -26,6 +26,9 @@
   .new { animation: flash 2.5s ease-out; }
   @keyframes flash { from { background: #2a3140; } to { background: transparent; } }
   #say h2 { color: var(--say); } #ask h2 { color: var(--ask); }
+  #wide { float: right; background: none; color: var(--dim); padding: 6px 10px; margin: -8px -10px -8px 0; font-size: 18px; line-height: 1; }
+  main.wide #say { grid-column: 1 / -1; order: -1; }   /* "Say this" on top, the whole width of the window */
+  main.wide #say .list { font-size: 18px; }
   #corrections h2 { color: var(--corr); } #data h2 { color: var(--data); } #warnings h2 { color: var(--warn); }
   .quote { color: var(--dim); font-style: italic; }
   .empty { color: var(--dim); font-size: 12px; }
@@ -122,7 +125,7 @@
 <main>
   <section id="warnings"><h2>Warnings</h2><div class="list"></div></section>
   <section id="ask"><h2>Ask this</h2><div class="list"></div></section>
-  <section id="say"><h2>Say this</h2><div class="list"></div></section>
+  <section id="say"><h2>Say this<button id="wide" aria-pressed="false"></button></h2><div class="list"></div></section>
   <section id="corrections"><h2>Corrections</h2><div class="list"></div></section>
   <section id="data"><h2>Relevant facts</h2><div class="list"></div></section>
 </main>
@@ -555,6 +558,18 @@ document.getElementById("pair").onclick = async () => {
   } catch { b.textContent = "did not work, try again"; }
   setTimeout(() => b.textContent = "Pair a device", 60000);
 };
+// "Say this" wide: on top of the other blocks, full width, bigger text; kept per device (localStorage)
+const setWide = on => {
+  const b = document.getElementById("wide");
+  document.querySelector("main").classList.toggle("wide", on);
+  b.textContent = on ? "⤡" : "⤢";
+  b.title = on ? "Back to normal size" : "Make Say this wide, above the other blocks";
+  b.setAttribute("aria-label", b.title);
+  b.setAttribute("aria-pressed", on);
+  try { localStorage.setItem("sayWide", on ? "1" : ""); } catch {}
+};
+setWide((() => { try { return localStorage.getItem("sayWide") === "1"; } catch { return false; } })());
+document.getElementById("wide").onclick = () => setWide(!document.querySelector("main").classList.contains("wide"));
 document.getElementById("warnings").addEventListener("click", ev => {
   const b = ev.target.closest("button.x");
   if (b) post("/mute", { kind: b.dataset.kind });

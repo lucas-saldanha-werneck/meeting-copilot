@@ -5278,6 +5278,13 @@ class RemoteAI(unittest.TestCase):
         self.assertIn('id="aihost"', page)
         self.assertIn("AI on this Mac", page)
 
+    def test_page_has_the_say_this_wide_button(self):
+        with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn('<button id="wide"', page)
+        self.assertIn("main.wide #say { grid-column: 1 / -1; order: -1; }", page)
+        self.assertIn('localStorage.getItem("sayWide")', page)
+
 
 class Seed(unittest.TestCase):
     def setUp(self):

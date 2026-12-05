@@ -2,7 +2,7 @@
 
 A live meeting copilot for macOS. While a meeting is recording in the [Muesli](https://github.com/Muesli-HQ/muesli) app, it reads Muesli's live transcript (read-only) and shows a local web page with:
 
-- **Say this / Ask this**: up to two short sentences or questions you could use right now.
+- **Say this / Ask this**: up to two short sentences or questions you could use right now. The ⤢ button on "Say this" makes it wide, above the other blocks, with bigger text (each device remembers it).
 - **Corrections**: something said that looks wrong, contradicts an earlier statement, has an inconsistent number, or is a commitment with no owner or deadline.
 - **Goals**: you type the meeting's goals; they get checked off as the conversation covers them.
 - **Relevant facts** (optional): looked up in folders of notes you choose and/or MCP tools you allow.
