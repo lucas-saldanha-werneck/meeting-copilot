@@ -494,16 +494,17 @@ document.getElementById("lang").onchange = async ev => {
 
 // ---- the AI answered nothing for ai_model.silent_min rounds in a row while people spoke (not "slow": it
 // answers, with empty lists): offer the next model in MEETING_COPILOT_MODELS, as a fresh AI
-let modelBusy = false, modelMsg = "";
+let modelBusy = false, modelMsg = "", modelOk = false, modelTimer = null;
 function modelUI(m) {
   const box = document.getElementById("silent");
   box.style.display = m && (m.show || modelMsg) ? "flex" : "none";
   if (!m) return;
   document.getElementById("silentmsg").textContent = modelMsg ||
-    `AI silent for ${m.silent} rounds while people speak (model: ${m.current}). It answers, but with nothing.`;
+    `AI silent: no suggestions for ${m.silent} rounds while people speak (model: ${m.current}).`;
   const b = document.getElementById("model");
   b.disabled = modelBusy;
-  b.style.display = m.next && m.next !== m.current ? "inline-block" : "none";
+  // right after a switch the button is hidden, so a second tap does not throw the fresh AI away
+  b.style.display = m.next && m.next !== m.current && !modelOk ? "inline-block" : "none";
   b.textContent = modelBusy ? "Switching…" : `Switch AI model: ${m.current} → ${m.next}`;
 }
 document.getElementById("model").onclick = async () => {
@@ -513,9 +514,11 @@ document.getElementById("model").onclick = async () => {
   let r = null, d = {};
   try { r = await post("/model", { from: m.current }); d = await r.json(); } catch {}
   modelBusy = false;
-  modelMsg = r && r.ok ? `New AI on ${d.model}: the next answers come from it.`
+  modelOk = !!(r && r.ok);
+  modelMsg = modelOk ? `New AI on ${d.model}: the next answers come from it.`
     : r && r.status === 409 ? `The model was already switched: now ${d.model || "?"}.` : "did not work, try again";
-  setTimeout(() => { modelMsg = ""; modelUI(last.ai_model); }, 6000);
+  clearTimeout(modelTimer);
+  modelTimer = setTimeout(() => { modelMsg = ""; modelOk = false; modelUI(last.ai_model); }, 6000);
   refresh();
 };
 

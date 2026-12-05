@@ -1555,7 +1555,8 @@ class State:
                 "remote": REMOTE.public(),
                 "ai_model": {"current": S.model, "next": next_model(), "silent": self.silent,
                              "silent_min": S.silent_rounds,
-                             "show": S.silent_rounds > 0 and self.silent >= S.silent_rounds},
+                             "show": S.silent_rounds > 0 and self.silent >= S.silent_rounds
+                             and self.meeting is not None and self.ai_allowed()},
                 "now": clock(now()),
             }
 
@@ -1671,6 +1672,11 @@ def spoken_at(line: dict, seen_at: float) -> float | None:
     h, mi, sec = map(int, m.groups())
     if h > 23 or mi > 59 or sec > 59:
         return None
+    try:   # an elapsed-time label ("00:01:05" for 65 s into the meeting) is not a clock time, even near midnight
+        if h == 0 and abs(mi * 60 + sec - float(line["start"])) < 2:
+            return None
+    except (KeyError, TypeError, ValueError):
+        pass
     day = datetime.fromtimestamp(seen_at)
     try:
         dur = float(line["end"]) - float(line["start"])
@@ -2938,6 +2944,7 @@ def assist_round(queued: float | None = None) -> None:
     speech = [f["spoken_at"] if f.get("spoken_at") else meeting_start.timestamp() + f["end"]
               for f in lines if f["id"] > seen and (f.get("spoken_at") or meeting_start)]
     t0 = now()
+    model = S.model   # a round that ends after a switch on the page does not count for the new model
     row = {"meeting": mid, "event": min(events, default=t0), "last_event": max(events, default=t0),
            "speech": max(speech) if speech else None, "start": t0}
     used, cost, err = frames, None, None
@@ -2962,6 +2969,9 @@ def assist_round(queued: float | None = None) -> None:
         timing["ok"] = True
     except Exception as ex:
         err = str(ex)[:200]
+        with E.lock:
+            if still_wanted(mid):
+                count_silent(lines, seen, None, model, now())
         raise
     finally:
         timing["result"] = round(_mono() - timing["q"], 2)
@@ -2981,15 +2991,7 @@ def assist_round(queued: float | None = None) -> None:
         if not still_wanted(mid):
             return
         E.assist_seen = max((f["id"] for f in lines), default=seen)
-        # the AI keeps answering nothing while people talk (it may be holding back on purpose, e.g. after a
-        # line it took as an instruction): counted for the page's "AI silent" notice. A round with nothing new
-        # said neither counts nor resets the count.
-        if any(f["id"] > seen for f in lines):
-            empty = not any(r.get(k) for k in ("say", "ask", "corrections"))
-            E.silent = E.silent + 1 if empty else 0
-            if empty and S.silent_rounds and E.silent == S.silent_rounds:
-                print(f"{clock(ts)} the AI ({S.model}) answered nothing for {E.silent} rounds in a row while "
-                      f"people spoke: the page offers to switch to {next_model()}", flush=True)
+        count_silent(lines, seen, r, model, ts)
         if used:
             E.frames_seen = max(E.frames_seen, max(fr["id"] for fr in used))
             E.vision_used = [{"id": fr["id"], "source": fr["source"], "ts": fr["ts"]} for fr in used]
@@ -3020,6 +3022,20 @@ def assist_round(queued: float | None = None) -> None:
         extra += " on the remote machine" if timing.get("where") == "remote" else " on this machine"
     print(f"{clock(ts)} assist ok in {ts - t0:.1f}s (event to answer {done['total_s']:.1f}s"
           f"{', ' + str(len(used)) + ' image(s)' if used else ''}){extra}", flush=True)
+
+def count_silent(lines: list[dict], seen: int, reply: dict | None, model: str, ts: float) -> None:
+    """For the page's "AI silent" notice: a round with new speech and no suggestion (empty lists, an answer
+    that was not JSON, or a failed round: reply None) adds one; a suggestion starts again from 0. A round
+    with nothing new said neither counts nor resets, nor does one that ran on the model before a switch on
+    the page (`model` is the one it started with). Call with E.lock held."""
+    if model != S.model or not any(f["id"] > seen for f in lines):
+        return
+    empty = reply is None or not any(reply.get(k) for k in ("say", "ask", "corrections"))
+    E.silent = E.silent + 1 if empty else 0
+    if empty and S.silent_rounds and E.silent == S.silent_rounds:
+        print(f"{clock(ts)} no suggestions from the AI ({model}) for {E.silent} rounds in a row while people "
+              f"spoke: the page offers to switch to {next_model()}", flush=True)
+
 
 def is_empty(text: str) -> bool:
     return not text or text.strip(" .*`\n").upper().startswith("EMPTY")

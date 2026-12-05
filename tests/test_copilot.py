@@ -94,6 +94,11 @@ class Logic(unittest.TestCase):
         # said before midnight, read after it: yesterday's clock time
         self.assertAlmostEqual(copilot.spoken_at(dict(ln, label="23:59:58"), datetime(2026, 12, 6, 0, 0, 7).timestamp()),
                                datetime(2026, 12, 5, 23, 59, 58).timestamp() + 2.4)
+        # near midnight: an elapsed-time label (the line's own start_seconds) is not a clock time; a real one is
+        night = datetime(2026, 12, 6, 0, 0, 50).timestamp()
+        self.assertIsNone(copilot.spoken_at({"label": "00:00:41", "start": 41.0, "end": 43.0}, night))
+        self.assertAlmostEqual(copilot.spoken_at({"label": "00:00:41", "start": 300.0, "end": 302.0}, night),
+                               datetime(2026, 12, 6, 0, 0, 41).timestamp() + 2)
         # a line's length that makes no sense is left out
         self.assertAlmostEqual(copilot.spoken_at(dict(ln, end=10.0), seen), datetime(2026, 12, 5, 13, 15, 40).timestamp())
         # not a clock time just before the line arrived (a fake meeting's elapsed time, later, too old): None
@@ -6088,7 +6093,7 @@ class Live(unittest.TestCase):
         st = self.state()
         self.assertGreaterEqual(st["ai_model"]["silent"], 2)
         self.assertEqual(st["say"], [])
-        self.assertIn("answered nothing for 2 rounds", self.log())
+        self.assertIn("for 2 rounds in a row while people spoke", self.log())
         pid = self.spawns()[-1]["pid"]
         self.assertEqual(self.post("/model", {"from": "haiku"}), 409)      # not the model now: nothing changes
         self.assertEqual(self.post("/model", {"from": 3}), 409)

@@ -171,7 +171,7 @@
 #MEETING_COPILOT_AI_FIRST_BYTE_S=6
 #MEETING_COPILOT_AI_ROUND_S=10
 # "AI silent" notice: after this many suggestions rounds in a row where people
-# spoke and the AI answered with nothing, the page says so and shows a "Switch AI
+# spoke and no suggestion came, the page says so and shows a "Switch AI
 # model" button. 0: never. Default: 5.
 #MEETING_COPILOT_SILENT_ROUNDS=5
 # The models that button goes through, in order (back to the first after the
