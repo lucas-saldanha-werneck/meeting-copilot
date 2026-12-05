@@ -5278,6 +5278,15 @@ class RemoteAI(unittest.TestCase):
         self.assertIn('id="aihost"', page)
         self.assertIn("AI on this Mac", page)
 
+    def test_page_keeps_the_screen_on_while_live(self):
+        with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn("screenWake(!!e.live)", page)
+        self.assertIn('navigator.wakeLock.request("screen")', page)
+        self.assertIn('addEventListener("release"', page)
+        self.assertIn('ex.name === "NotAllowedError"', page)
+        self.assertIn("if (!document.hidden) screenWake()", page)
+
     def test_page_has_the_say_this_wide_button(self):
         with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
             page = f.read()

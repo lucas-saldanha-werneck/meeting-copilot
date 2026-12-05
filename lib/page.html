@@ -173,6 +173,7 @@ async function refresh(wait) {
   if (e.version && pageVersion && e.version !== pageVersion && !cam.stream) { location.reload(); return; }
   pageVersion = pageVersion || e.version;
   last = e;
+  screenWake(!!e.live);
   const ai = document.getElementById("ai");
   ai.style.display = e.confirm_ai ? "inline-block" : "none";
   ai.className = e.ai_on || e.ai_next ? "" : "ask";
@@ -466,6 +467,30 @@ camEl("camfile").onchange = async ev => {
     c.toBlob(b => { if (b) camSend(b, true); }, "image/jpeg", 0.7);
   } catch { cam.msg = "could not read that photo"; camPaint(); }
 };
+// keep the screen on while a meeting is live and the page is visible. Its own lock, apart from cam.wake
+// (the camera's), so releasing one never drops the other. The browser drops the lock when the page is hidden:
+// ask again when it is visible again; a refusal (Safari wants a touch) retries on the next tap.
+const sw = { lock: null, want: false, busy: false, tap: false };
+async function screenWake(want) {
+  if (want !== undefined) sw.want = want;
+  if (!navigator.wakeLock) return;
+  if (!sw.want) { const l = sw.lock; sw.lock = null; if (l) try { await l.release(); } catch {} return; }
+  if (sw.lock || sw.busy || document.hidden) return;
+  sw.busy = true;
+  try {
+    const l = await navigator.wakeLock.request("screen");
+    if (sw.want) { sw.lock = l; l.addEventListener("release", () => { if (sw.lock === l) { sw.lock = null; screenWake(); } }); }
+    else l.release().catch(() => {});
+  } catch (ex) {
+    console.log("screen wake lock refused: " + (ex && ex.name || "error"));
+    if (ex && ex.name === "NotAllowedError" && !sw.tap) {
+      sw.tap = true;
+      document.addEventListener("pointerdown", () => { sw.tap = false; screenWake(); }, { once: true });
+    }
+  }
+  sw.busy = false;
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) screenWake(); });
 // leaving the page (or the phone locking) turns the camera off, on the Mac too (keepalive: the request
 // still goes out while the page is being frozen or closed)
 const camHide = () => { if (cam.stream) { const p = camOffPath(); camStopLocal(); post(p, { on: false }, true).catch(() => {}); } };
