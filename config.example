@@ -222,6 +222,10 @@
 #MEETING_COPILOT_ASSIST_S=25
 #MEETING_COPILOT_DATA_S=45
 #MEETING_COPILOT_POLL_S=5
+# A new transcript line starts a suggestions round once this many seconds passed
+# since the last one started (default: ASSIST_S; 0 = right away). ASSIST_S still
+# spaces the rounds a new screen/camera frame starts alone.
+#MEETING_COPILOT_ASSIST_LINE_S=
 
 # Data folder (log, pid file). Default: $XDG_DATA_HOME/meeting-copilot,
 # or ~/.local/share/meeting-copilot.

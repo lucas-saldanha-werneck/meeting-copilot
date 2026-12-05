@@ -154,15 +154,17 @@ function list(id, items, render, emptyText = "nothing yet") {
 let editing = false;
 let pageVersion = "";
 let last = {}, aiMsg = "", screenMsg = "";
-async function refresh() {
+// wait: the Mac holds the request until something new arrives (a suggestion shows at once) or 2 s pass.
+// Returns false when the copilot did not answer.
+async function refresh(wait) {
   let e;
   const langAt = langSeq;   // a reply to a request sent before the last language pick has the old language
   try {
-    const r = await fetch("/state");
-    if (r.status === 401) { location.reload(); return; }   // logged out: the login page asks for a code
+    const r = await fetch(wait && last.gen !== undefined ? "/state?wait=" + last.gen : "/state");
+    if (r.status === 401) { location.reload(); return false; }   // logged out: the login page asks for a code
     e = await r.json();
   }
-  catch { document.getElementById("status").textContent = "copilot stopped"; return; }
+  catch { document.getElementById("status").textContent = "copilot stopped"; return false; }
   const st = document.getElementById("status");
   st.textContent = e.status; st.className = "pill" + (e.live ? " live" : "");
   document.getElementById("title").textContent = e.meeting ? e.meeting.title : "";
@@ -233,6 +235,7 @@ async function refresh() {
   document.getElementById("lines").innerHTML = (e.lines || []).slice(-3).map(f =>
     `<div>${f.who === "You" ? "You" : "Others"}: ${esc(f.text)}</div>`).join("") +
     (e.errors || []).map(x => `<div style="color:var(--warn)">${esc(x)}</div>`).join("");
+  return true;
 }
 
 // ---- phone camera: a live preview, one frame every camera_s seconds (only when it changed), upload as JPEG
@@ -592,8 +595,15 @@ document.getElementById("save").onclick = async () => {
   document.getElementById("saved").textContent = ok ? "saved" : "not saved, try again";
   setTimeout(() => document.getElementById("saved").textContent = "", ok ? 2000 : 6000);
 };
-refresh();
-setInterval(refresh, 2000);
+// one waiting request at a time: the next goes out when the last one comes back (every 2 s at most when
+// nothing changes, as the old timer); 2 s pause after a failure
+(async function follow() {
+  for (;;) {
+    let ok = false;
+    try { ok = await refresh(true); } catch {}
+    await new Promise(res => setTimeout(res, ok ? 50 : 2000));
+  }
+})();
 </script>
 </body>
 </html>
