@@ -5282,8 +5282,10 @@ class RemoteAI(unittest.TestCase):
         with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
             page = f.read()
         self.assertIn('<button id="wide"', page)
-        self.assertIn("main.wide #say { grid-column: 1 / -1; order: -1; }", page)
+        self.assertIn("main.wide #say", page)
         self.assertIn('localStorage.getItem("sayWide")', page)
+        self.assertIn('localStorage.setItem("sayWide"', page)
+        self.assertIn('getElementById("wide").onclick', page)
 
 
 class Seed(unittest.TestCase):

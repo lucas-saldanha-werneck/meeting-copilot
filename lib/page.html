@@ -26,8 +26,11 @@
   .new { animation: flash 2.5s ease-out; }
   @keyframes flash { from { background: #2a3140; } to { background: transparent; } }
   #say h2 { color: var(--say); } #ask h2 { color: var(--ask); }
-  #wide { float: right; background: none; color: var(--dim); padding: 6px 10px; margin: -8px -10px -8px 0; font-size: 18px; line-height: 1; }
-  main.wide #say { grid-column: 1 / -1; order: -1; }   /* "Say this" on top, the whole width of the window */
+  #wide { float: right; background: none; color: var(--dim); min-width: 44px; min-height: 44px; padding: 0; margin: -14px -12px -14px 0; font-size: 18px; line-height: 1; }
+  /* wide: "Say this" on top, the whole width of the window; flex so the other blocks still fill their row */
+  main.wide { display: flex; flex-wrap: wrap; }
+  main.wide > section { flex: 1 1 260px; }
+  main.wide #say { flex-basis: 100%; order: -1; }
   main.wide #say .list { font-size: 18px; }
   #corrections h2 { color: var(--corr); } #data h2 { color: var(--data); } #warnings h2 { color: var(--warn); }
   .quote { color: var(--dim); font-style: italic; }
@@ -125,7 +128,7 @@
 <main>
   <section id="warnings"><h2>Warnings</h2><div class="list"></div></section>
   <section id="ask"><h2>Ask this</h2><div class="list"></div></section>
-  <section id="say"><h2>Say this<button id="wide" aria-pressed="false"></button></h2><div class="list"></div></section>
+  <section id="say"><h2>Say this<button id="wide" aria-pressed="false" aria-label="Wide Say this"></button></h2><div class="list"></div></section>
   <section id="corrections"><h2>Corrections</h2><div class="list"></div></section>
   <section id="data"><h2>Relevant facts</h2><div class="list"></div></section>
 </main>
@@ -564,7 +567,6 @@ const setWide = on => {
   document.querySelector("main").classList.toggle("wide", on);
   b.textContent = on ? "⤡" : "⤢";
   b.title = on ? "Back to normal size" : "Make Say this wide, above the other blocks";
-  b.setAttribute("aria-label", b.title);
   b.setAttribute("aria-pressed", on);
   try { localStorage.setItem("sayWide", on ? "1" : ""); } catch {}
 };
