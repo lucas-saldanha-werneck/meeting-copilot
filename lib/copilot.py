@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -672,6 +672,9 @@ class Settings:
         self.data_model = g("DATA_MODEL", self.model)
         self.poll_s = float(g("POLL_S", "5"))
         self.assist_s = float(g("ASSIST_S", "25"))
+        # a new transcript line starts a suggestions round once this many seconds passed since the last one
+        # started (ASSIST_S still spaces the rounds a new screen/camera frame alone starts). Default: ASSIST_S
+        self.assist_line_s = float(g("ASSIST_LINE_S", str(self.assist_s)))
         self.data_s = float(g("DATA_S", "45"))
         self.data_dir = data_dir_from(cfg)
         self.token = ""   # set by main() from load_token(); empty = every request is refused
@@ -4293,6 +4296,7 @@ def look_deep_run(d: dict, msg: str, frames: list[dict], shown: list[str], quest
             del E.look_items[:-LOOK_KEEP_ITEMS]
             if E.look_deep is d:
                 E.look_deep = None
+        CHANGES.bump()
         print(f"{clock(ts)} look: deep done deep={_mono() - t0:.1f} first={timing.get('first_s', 0):.1f} "
               f"items={len(found[:3])} fixes={sum(1 for i in found[:3] if i['fixes'])}", flush=True)
     except Exception as ex:
@@ -4773,11 +4777,13 @@ class Queue:
                 except Exception as ex:
                     error(f"{task.__name__}: {ex}")
                     traceback.print_exc()
+                CHANGES.bump()   # its answer (if any) goes to the page now
                 with self.lock:
                     queued, self.again = self.again, None
                     if queued is None:
                         self.busy = False
-                        return
+                        break
+            LOOP_WAKE.set()   # free again: the loop starts the next due call now, not up to POLL_S later
 
         threading.Thread(target=run, args=(t,), daemon=True).start()
         return True
@@ -4794,6 +4800,59 @@ def request_assist() -> bool:
     return QA.try_run(assist_round, coalesce=True)
 
 
+class Changes:
+    """A counter the page waits on (GET /state?wait=<gen>): bumped when a suggestion, a fact, a Look item or a
+    transcript line arrives, so the page shows it at once instead of at its next 2-second refresh."""
+
+    def __init__(self) -> None:
+        self.gen = 0
+        self.cond = threading.Condition()
+
+    def bump(self) -> None:
+        with self.cond:
+            self.gen += 1
+            self.cond.notify_all()
+
+    def wait(self, seen: int, timeout: float) -> int:
+        """Returns the counter once it differs from `seen`, or after `timeout` seconds."""
+        with self.cond:
+            self.cond.wait_for(lambda: self.gen != seen, timeout)
+            return self.gen
+
+
+CHANGES = Changes()
+STATE_WAIT_S = 2.0     # longest a GET /state?wait=... is held: the page's old refresh period
+LOOP_WAKE = threading.Event()   # set when a suggestions round ends: the loop checks for the next one at once
+WATCH_STEP_S = 0.1     # how often the loop looks at Muesli's database files between two reads
+
+
+def muesli_sig(db: Path) -> tuple:
+    """Size and change time of Muesli's database and its -wal file: they change when Muesli writes a line."""
+    out = []
+    for f in (db, db.with_name(db.name + "-wal")):
+        try:
+            st = f.stat()
+            out.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def wait_muesli(db: Path, sig: tuple, timeout: float) -> None:
+    """Sleeps up to `timeout` (POLL_S), back early when Muesli wrote to its database since `sig` was taken (a
+    new transcript line is read within WATCH_STEP_S, not up to POLL_S later) or a suggestions round ended."""
+    end = _mono() + timeout
+    while True:
+        left = end - _mono()
+        if left <= 0:
+            return
+        if LOOP_WAKE.wait(min(WATCH_STEP_S, left)):
+            LOOP_WAKE.clear()
+            return
+        if muesli_sig(db) != sig:
+            return
+
+
 def read_new_lines(con: sqlite3.Connection, meeting_id: int) -> None:
     lines = new_lines(con, meeting_id, E.last_id)
     if lines:
@@ -4805,17 +4864,22 @@ def read_new_lines(con: sqlite3.Connection, meeting_id: int) -> None:
             E.lines.extend(lines)
             E.last_id = lines[-1]["id"]
             E.metrics = compute_metrics(E.lines)
+        CHANGES.bump()
 
 
 def assist_due(t: float) -> bool:
-    """A suggestions round is due: a new transcript line, or a new screen/camera frame (a slide that changed
-    during a silence), since the last round, and ASSIST_S since the last one started. Both AI modes use it."""
+    """A suggestions round is due: a new transcript line since the last round and ASSIST_LINE_S since the last
+    one started, or a new screen/camera frame (a slide that changed during a silence) and ASSIST_S since the
+    last one started. Both AI modes use it."""
+    gap = t - E.last_assist
+    if E.last_id > E.assist_seen and gap >= S.assist_line_s:
+        return True
     mid = (E.meeting or {}).get("id")
     sources = vision_sources()
     # only a frame the round would really send (current, as for_ai picks them): a stale one never sent would
     # keep the round due, and a paid call would run every ASSIST_S in a silence
     new_frame = mid is not None and bool(sources) and FRAMES.newest_id(mid, sources, t) > E.frames_seen
-    return (E.last_id > E.assist_seen or new_frame) and t - E.last_assist >= S.assist_s
+    return new_frame and gap >= S.assist_s
 
 
 def schedule_ai(t: float) -> None:
@@ -4848,6 +4912,7 @@ def next_round(t: float) -> str | None:
 
 def loop(db: Path) -> None:
     while True:
+        sig = muesli_sig(db)   # before the read: a line Muesli writes during it wakes the next one at once
         try:
             con = open_db(db)
             try:
@@ -4903,7 +4968,7 @@ def loop(db: Path) -> None:
             ai_reconcile()   # AI turned off, the next-meeting click expired, a process that died: catch up
         except Exception as ex:
             error(f"AI process: {ex}")
-        time.sleep(S.poll_s)
+        wait_muesli(db, sig, S.poll_s)
 
 # ---------------------------------------------------------------- local server
 
@@ -5460,7 +5525,15 @@ class Page(BaseHTTPRequestHandler):
         if path == "/":
             return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
         if path == "/state":
-            return self._send(200, json.dumps(E.public(), ensure_ascii=False).encode(), "application/json")
+            # ?wait=<gen>: held until something new arrives (CHANGES), at most STATE_WAIT_S, so a suggestion
+            # shows at once; without it, at once
+            try:
+                seen = int(dict(parse_qsl(urlsplit(self.path).query)).get("wait", ""))
+            except ValueError:
+                seen = None
+            gen = CHANGES.wait(seen, STATE_WAIT_S) if seen is not None else CHANGES.gen
+            state = {**E.public(), "gen": gen}
+            return self._send(200, json.dumps(state, ensure_ascii=False).encode(), "application/json")
         if path == "/frame":
             # a frame the page shows as "what the AI saw": by its id, only while it is kept
             try:
