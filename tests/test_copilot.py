@@ -170,6 +170,47 @@ class Logic(unittest.TestCase):
                              "Third", "Fourth"], shown)
         self.assertEqual(out, ["Confirm the date.", "Third"])
 
+    def test_say_replaces_the_card_on_the_same_subject(self):
+        old_e = copilot.E
+        self.addCleanup(setattr, copilot, "E", old_e)
+        copilot.E = copilot.State()
+        e = copilot.E
+        copilot.apply_say(["Let us fix the launch date on the 15th.", "Ask legal to review the contract."], 1.0)
+        self.assertEqual([d["id"] for d in e.say], ["s1", "s2"])
+        # same subject, other words: takes the card's place and becomes the newest, same id
+        copilot.apply_say([{"text": "Propose the 22nd for launch, the 15th is too tight.", "replaces": "s1"}], 2.0)
+        self.assertEqual([(d["id"], d["ts"]) for d in e.say], [("s2", 1.0), ("s1", 2.0)])
+        self.assertEqual(e.say[-1]["text"], "Propose the 22nd for launch, the 15th is too tight.")
+        # a new subject (no replaces), a plain string and an unknown id all add a card
+        copilot.apply_say([{"text": "Name an owner for the budget."}], 3.0)
+        copilot.apply_say(["Book the room for Friday."], 3.5)
+        copilot.apply_say([{"text": "Share the slides afterwards.", "replaces": "s99"}], 4.0)
+        self.assertEqual(len(e.say), 5)
+        # a replacement that repeats its card, or another card, changes nothing
+        before = [dict(d) for d in e.say]
+        copilot.apply_say([{"text": "Name an owner for the budget!", "replaces": "s1"}], 5.0)
+        copilot.apply_say([{"text": "Name an owner for the budget", "replaces": "s2"}], 5.0)
+        self.assertEqual(e.say, before)
+
+    def test_shown_say_items_carry_ids_even_from_a_saved_session(self):
+        old_e = copilot.E
+        self.addCleanup(setattr, copilot, "E", old_e)
+        copilot.E = copilot.State()
+        copilot.E.say[:] = [{"text": "from a saved session", "ts": 1.0}]
+        copilot.say_ids()
+        copilot.apply_say(["New thing."], 2.0)
+        self.assertEqual([d["id"] for d in copilot.E.say], ["s1", "s2"])
+
+    def test_later_turns_of_the_kept_open_process_list_the_say_cards_with_ids(self):
+        sess = copilot.Session() if hasattr(copilot, "Session") else type(copilot.SESSION)()
+        sess.sent_upto = 0
+        snap = {"lines": [], "seen": 0, "shown": [], "ctx": "c", "goals": "", "gsig": sess.goals_sent,
+                "say_cards": ["[s1] Fix the date.", "[s4] Name an owner."]}
+        msg, _ = sess._message(snap, False)
+        self.assertIn("- [s1] Fix the date.\n- [s4] Name an owner.", msg)
+        snap["say_cards"] = []
+        self.assertNotIn("[s1]", sess._message(snap, False)[0])
+
     def test_next_meeting_click_waits_with_no_limit_by_default(self):
         old_s = getattr(copilot, "S", None)
         copilot.S = copilot.Settings({"MEETING_COPILOT_CONFIRM_AI": "1"})
