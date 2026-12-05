@@ -16,6 +16,7 @@ suggestions JSON. It ends at the end of its input. Test knobs (environment):
   FAKE_CLAUDE_TOKENS      context tokens reported per turn (grows with each turn of the process)
   FAKE_CLAUDE_REFUSE_KEY  1: a process started with ANTHROPIC_API_KEY answers "Credit balance is too low"
   FAKE_CLAUDE_WHERE       written in every entry as "where" (default "local"; the fake remote sets "remote")
+  FAKE_CLAUDE_SILENT_MODEL a model name: a kept-open process started with that --model answers empty lists
 Every entry has "key": whether ANTHROPIC_API_KEY was set (never its value).
 `--version` prints a version and logs nothing (the remote machine's check).
 A message with images (content blocks) is logged with "text" and "images" ([{media_type, len}]) in both modes.
@@ -93,7 +94,9 @@ def stream_mode():
             time.sleep(3600)          # a stuck call: silent, never answers
         time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP", "0")))
         emit({"type": "stream_event", "event": {"type": "message_start"}})
+        silent = "--model" in argv and argv[argv.index("--model") + 1] == os.environ.get("FAKE_CLAUDE_SILENT_MODEL")
         text = "Sorry, I cannot help with that." if first_time(os.environ.get("FAKE_CLAUDE_BAD_ONCE")) \
+            else json.dumps({"say": [], "ask": [], "corrections": [], "goals_covered": []}) if silent \
             else "```json\n" + json.dumps(SUGGESTIONS) + "\n```"
         emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
         emit({"type": "result", "subtype": "success", "is_error": False, "result": text, "num_turns": 1,

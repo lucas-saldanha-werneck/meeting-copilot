@@ -45,7 +45,7 @@ import traceback
 import unicodedata
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.19.1"
+__version__ = "0.20.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -659,6 +659,9 @@ def typesafe_key(key_file: str = "", notices: list | None = None) -> str:
 LAN_NETS = tuple(ipaddress.ip_network(n) for n in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
 
+# A model name the page may switch to (MEETING_COPILOT_MODELS): "sonnet", "claude-opus-4-1", "opus[1m]".
+MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}")
+
 
 class Settings:
     def __init__(self, cfg: dict) -> None:
@@ -691,6 +694,24 @@ class Settings:
         # the round is tried once more
         self.first_byte_s = self._num(g, "AI_FIRST_BYTE_S", 6.0)
         self.round_s = self._num(g, "AI_ROUND_S", 10.0)
+        # SILENT_ROUNDS: after this many suggestions rounds in a row with new speech and an empty answer, the
+        # page says the AI is silent and offers "Switch AI model" (0 = never). MODELS: the models that button
+        # goes through, in order, back to the first after the last; MODEL is where it starts.
+        try:
+            self.silent_rounds = max(0, int(g("SILENT_ROUNDS", "5")))
+        except ValueError:
+            self.notices.append(f"MEETING_COPILOT_SILENT_ROUNDS must be a whole number, using 5: {g('SILENT_ROUNDS')}")
+            self.silent_rounds = 5
+        self.models = []
+        for m in g("MODELS", "sonnet,opus,haiku").replace(" ", ",").split(","):
+            if not m:
+                continue
+            if not MODEL_NAME_RE.fullmatch(m):
+                self.notices.append(f"MEETING_COPILOT_MODELS: not a model name, left out: {m[:60]}")
+            elif m not in self.models:
+                self.models.append(m)
+        if self.model not in self.models:
+            self.models.insert(0, self.model)
         # SAVE_FORMAT=markdown: a readable "<Muesli export name>-copilot.md" instead of the JSON
         self.save_format = g("SAVE_FORMAT", "json").strip().lower()
         if self.save_format not in ("json", "markdown"):
@@ -1328,6 +1349,34 @@ def set_language(value: str) -> bool:
     return True
 
 
+MODEL_LOCK = threading.Lock()   # S.model changes only here (switch_model)
+
+
+def next_model(current: str | None = None) -> str:
+    """The model after `current` (default: the suggestions model now) in MEETING_COPILOT_MODELS, back to the
+    first after the last."""
+    models = S.models or [S.model]
+    current = S.model if current is None else current
+    return models[(models.index(current) + 1) % len(models)] if current in models else models[0]
+
+
+def switch_model(seen: str) -> str | None:
+    """The page's "Switch AI model": the suggestions model goes from `seen` (the model the page showed) to the
+    next one in MEETING_COPILOT_MODELS, and the silent count starts again. None, with nothing changed, when
+    the model is no longer `seen` (another page switched first) or there is no other model. The kept-open
+    process is replaced by the caller (AssistSession.relanguage): a fresh one, without the old conversation.
+    Until a restart; MEETING_COPILOT_DATA_MODEL and the Look models stay as they are."""
+    with MODEL_LOCK:
+        new = next_model(seen)
+        if S.model != seen or new == seen:
+            return None
+        S.model = new
+    with E.lock:
+        E.silent = 0
+    print(f"{clock(now())} suggestions model switched on the page: {seen} -> {new}", flush=True)
+    return new
+
+
 def context_text() -> str:
     return "## About the user (from their context file)\n" + S.context if S.context else ""
 
@@ -1445,6 +1494,7 @@ class State:
         self.vision_used: list[dict] = []  # {id, source, ts} of the frames in the last answer
         self.vision_used_at = 0.0
         self.rounds: list[dict] = []      # response time of each suggestions round (see record_round)
+        self.silent = 0                   # suggestions rounds in a row with new speech and an empty answer
 
     def ai_allowed(self, meeting_id=None) -> bool:
         """May the AI run for this meeting (default: the current one)? Always yes without CONFIRM_AI."""
@@ -1503,6 +1553,9 @@ class State:
                 "errors": STARTUP_ERRORS + last(self.errors, 3),
                 "ai_rounds": self.rounds[-5:],
                 "remote": REMOTE.public(),
+                "ai_model": {"current": S.model, "next": next_model(), "silent": self.silent,
+                             "silent_min": S.silent_rounds,
+                             "show": S.silent_rounds > 0 and self.silent >= S.silent_rounds},
                 "now": clock(now()),
             }
 
@@ -1590,15 +1643,45 @@ def live_meeting(con: sqlite3.Connection) -> dict | None:
 
 def new_lines(con: sqlite3.Connection, meeting_id: int, after: int) -> list[dict]:
     rows = con.execute(
-        "SELECT id, speaker, start_seconds, end_seconds, text FROM meeting_transcript_checkpoints "
+        "SELECT id, speaker, start_seconds, end_seconds, timestamp_label, text FROM meeting_transcript_checkpoints "
         "WHERE meeting_id = ? AND id > ? ORDER BY id",
         (meeting_id, after),
     ).fetchall()
     return [
         {"id": r["id"], "who": r["speaker"], "start": r["start_seconds"],
-         "end": r["end_seconds"], "text": r["text"].strip()}
+         "end": r["end_seconds"], "label": r["timestamp_label"], "text": r["text"].strip()}
         for r in rows if r["text"].strip()
     ]
+
+
+LABEL_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})")
+LABEL_MAX_AGE_S = 3600   # a label older than this when the line arrives is not taken as the time it was said
+
+
+def spoken_at(line: dict, seen_at: float) -> float | None:
+    """When the line was said (its end), as a timestamp, from Muesli's timestamp_label: the Mac's local clock
+    time at the line's start ("13:15:40", the time in Muesli's own transcript), plus the line's length. Not
+    the meeting's start_time + end_seconds: Muesli's seconds fall behind the clock (they lagged 99 s
+    behind it in one meeting and drifted to 18 min in another, while the labels matched the clock), so
+    that sum made the copilot look 100 s late. None when the label is not a clock time, or is not on the
+    clock just before seen_at (a fake meeting's "00:01:05")."""
+    m = LABEL_RE.fullmatch(str(line.get("label") or "").strip())
+    if not m:
+        return None
+    h, mi, sec = map(int, m.groups())
+    if h > 23 or mi > 59 or sec > 59:
+        return None
+    day = datetime.fromtimestamp(seen_at)
+    try:
+        dur = float(line["end"]) - float(line["start"])
+    except (KeyError, TypeError, ValueError):
+        dur = 0.0
+    dur = dur if 0 <= dur <= 600 else 0.0
+    for back in (0, 1):   # a line said just before midnight and read just after it: the label is yesterday's
+        t = (day - timedelta(days=back)).replace(hour=h, minute=mi, second=sec, microsecond=0).timestamp()
+        if -5 <= seen_at - t <= LABEL_MAX_AGE_S:
+            return t + dur
+    return None
 
 # ---------------------------------------------------------------- metrics (no AI)
 
@@ -2490,14 +2573,15 @@ class AssistSession:
         self.pause: Path | None = None       # the API credit pause file to write if the API refuses
         self.prompt = ""                     # the system prompt it was started with
         self.remote = False                  # it runs on the MEETING_COPILOT_REMOTE machine
+        self.model = ""                      # the model it was started with
 
     @staticmethod
     def system_prompt() -> str:
         """The system prompt a process started now gets (your language, context, prompt and picture setup)."""
         return assist_prompt() + (IMAGES_NOTE if vision_configured() else "") + ASSIST_FORMAT
 
-    def cmd(self, prompt: str, remote: bool = False) -> list[str]:
-        args = ["-p", "--model", S.model,
+    def cmd(self, prompt: str, remote: bool = False, model: str | None = None) -> list[str]:
+        args = ["-p", "--model", model or S.model,
                 # no settings file from anywhere, as in run_claude; no tools at all
                 "--no-session-persistence", "--setting-sources", "",
                 "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -2520,7 +2604,8 @@ class AssistSession:
         env, mode, pause = (None, "the remote machine", None) if remote else \
             CREDIT.choose() if S.credit else (None, "subscription", None)
         prompt = self.system_prompt()   # read once: what it runs with is what self.prompt says
-        p = subprocess.Popen(self.cmd(prompt, remote), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        model = S.model                 # the same for the model (the page may switch it)
+        p = subprocess.Popen(self.cmd(prompt, remote, model), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
                              cwd=str(cwd), env=env)
         self.mode, self.pause, self.remote = mode, pause, remote
@@ -2529,7 +2614,7 @@ class AssistSession:
         threading.Thread(target=self._read, args=(p, q), daemon=True).start()
         threading.Thread(target=self._read_err, args=(p, err), daemon=True).start()
         self.proc, self.events, self.stderr, self.owner, self.started = p, q, err, owner, _mono()
-        self.prompt = prompt
+        self.prompt, self.model = prompt, model
         self.seeded, self.sent_upto, self.goals_sent, self.turns, self.tokens = False, 0, None, 0, 0
         self.spawns += 1
 
@@ -2594,9 +2679,10 @@ class AssistSession:
         return True
 
     def stale(self) -> bool:
-        """Was it started with another system prompt than a fresh one gets now (the language changed), or on
-        the other machine than a fresh one would use (the remote machine went out or came back)?"""
-        return self.prompt != self.system_prompt() or self.remote != REMOTE.use()
+        """Was it started with another system prompt than a fresh one gets now (the language changed), with
+        another model (switched on the page), or on the other machine than a fresh one would use (the remote
+        machine went out or came back)?"""
+        return self.prompt != self.system_prompt() or self.model != S.model or self.remote != REMOTE.use()
 
     def warm(self, owner, why: str = "") -> None:
         """Starts the process ahead of the first round, so that round has no start-up cost. A process armed
@@ -2847,7 +2933,10 @@ def assist_round(queued: float | None = None) -> None:
     # what this round answers: the transcript lines and frames that arrived since the last answer
     events = [f["seen_at"] for f in lines if f["id"] > seen and f.get("seen_at")]
     events += [fr["ts"] for fr in frames if fr["id"] > frames_seen]
-    speech = [meeting_start.timestamp() + f["end"] for f in lines if f["id"] > seen] if meeting_start else []
+    # when the newest new line was said: from Muesli's clock label (spoken_at); start_time + end_seconds only
+    # for a line without a usable label (that sum falls behind the clock, see spoken_at)
+    speech = [f["spoken_at"] if f.get("spoken_at") else meeting_start.timestamp() + f["end"]
+              for f in lines if f["id"] > seen and (f.get("spoken_at") or meeting_start)]
     t0 = now()
     row = {"meeting": mid, "event": min(events, default=t0), "last_event": max(events, default=t0),
            "speech": max(speech) if speech else None, "start": t0}
@@ -2892,6 +2981,15 @@ def assist_round(queued: float | None = None) -> None:
         if not still_wanted(mid):
             return
         E.assist_seen = max((f["id"] for f in lines), default=seen)
+        # the AI keeps answering nothing while people talk (it may be holding back on purpose, e.g. after a
+        # line it took as an instruction): counted for the page's "AI silent" notice. A round with nothing new
+        # said neither counts nor resets the count.
+        if any(f["id"] > seen for f in lines):
+            empty = not any(r.get(k) for k in ("say", "ask", "corrections"))
+            E.silent = E.silent + 1 if empty else 0
+            if empty and S.silent_rounds and E.silent == S.silent_rounds:
+                print(f"{clock(ts)} the AI ({S.model}) answered nothing for {E.silent} rounds in a row while "
+                      f"people spoke: the page offers to switch to {next_model()}", flush=True)
         if used:
             E.frames_seen = max(E.frames_seen, max(fr["id"] for fr in used))
             E.vision_used = [{"id": fr["id"], "source": fr["source"], "ts": fr["ts"]} for fr in used]
@@ -4686,6 +4784,7 @@ def read_new_lines(con: sqlite3.Connection, meeting_id: int) -> None:
         t = now()
         for f in lines:
             f["seen_at"] = t   # when the copilot got it: the start of "event to answer"
+            f["spoken_at"] = spoken_at(f, t)   # when it was said (None: not known from Muesli's label)
         with E.lock:
             E.lines.extend(lines)
             E.last_id = lines[-1]["id"]
@@ -5650,6 +5749,17 @@ class Page(BaseHTTPRequestHandler):
             if changed:
                 threading.Thread(target=SESSION.relanguage, daemon=True).start()
             return self._json(200, {"ok": True, "language": value})
+        if path == "/model":
+            # {"from": the model /state showed}: "Switch AI model", to the next one in MEETING_COPILOT_MODELS;
+            # a fresh AI process, without the old conversation, takes the next round. 409 when the model is no
+            # longer "from" (another page switched first): the page shows the model now.
+            seen = body.get("from")
+            new = switch_model(seen) if isinstance(seen, str) else None
+            if new is None:
+                return self._json(409, {"error": "the model changed meanwhile", "model": S.model})
+            threading.Thread(target=SESSION.relanguage, args=(f"AI model switched on the page: {seen} -> {new}",),
+                             daemon=True).start()
+            return self._json(200, {"ok": True, "model": new, "next": next_model()})
         if path == "/pair":
             code, left, _ = PAIR.get_or_create()   # someone logged in (or the Mac's `meeting-copilot code`)
             return self._json(200, {"code": code, "expires_in": left})

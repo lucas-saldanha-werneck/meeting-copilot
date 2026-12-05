@@ -6,6 +6,7 @@ invented meeting, and a fake `claude` first on PATH (tests/fake_claude.py). No r
 """
 import base64
 import contextlib
+from datetime import datetime
 import filecmp
 import hashlib
 import http.client
@@ -84,6 +85,53 @@ def line(i, who, start, end, text):
 
 
 class Logic(unittest.TestCase):
+    def test_spoken_at_takes_the_clock_from_muesli_label(self):
+        seen = datetime(2026, 12, 5, 13, 15, 52).timestamp()
+        ln = {"label": "13:15:40", "start": 41.0, "end": 43.4}
+        self.assertAlmostEqual(copilot.spoken_at(ln, seen), datetime(2026, 12, 5, 13, 15, 40).timestamp() + 2.4)
+        self.assertAlmostEqual(copilot.spoken_at(dict(ln, label="9:05:00"), datetime(2026, 12, 5, 9, 5, 9).timestamp()),
+                               datetime(2026, 12, 5, 9, 5, 0).timestamp() + 2.4)
+        # said before midnight, read after it: yesterday's clock time
+        self.assertAlmostEqual(copilot.spoken_at(dict(ln, label="23:59:58"), datetime(2026, 12, 6, 0, 0, 7).timestamp()),
+                               datetime(2026, 12, 5, 23, 59, 58).timestamp() + 2.4)
+        # a line's length that makes no sense is left out
+        self.assertAlmostEqual(copilot.spoken_at(dict(ln, end=10.0), seen), datetime(2026, 12, 5, 13, 15, 40).timestamp())
+        # not a clock time just before the line arrived (a fake meeting's elapsed time, later, too old): None
+        for label in ("00:01:05", "13:16:30", "11:00:00", "", None, "25:00:00", "13:15", "x13:15:40"):
+            self.assertIsNone(copilot.spoken_at(dict(ln, label=label), seen), label)
+
+    def test_models_list_and_next_model(self):
+        s = copilot.Settings({"MEETING_COPILOT_MODELS": "sonnet, opus,,haiku,opus,x;rm"})
+        self.assertEqual(s.models, ["sonnet", "opus", "haiku"])
+        self.assertTrue(any("x;rm" in n for n in s.notices), s.notices)
+        self.assertEqual(copilot.Settings({}).models, ["sonnet", "opus", "haiku"])
+        self.assertEqual(copilot.Settings({}).silent_rounds, 5)
+        self.assertEqual(copilot.Settings({"MEETING_COPILOT_SILENT_ROUNDS": "0"}).silent_rounds, 0)
+        bad = copilot.Settings({"MEETING_COPILOT_SILENT_ROUNDS": "many"})
+        self.assertEqual(bad.silent_rounds, 5)
+        self.assertTrue(any("SILENT_ROUNDS" in n for n in bad.notices))
+        # MODEL not in the list: it comes first
+        self.assertEqual(copilot.Settings({"MEETING_COPILOT_MODEL": "claude-opus-4-1",
+                                           "MEETING_COPILOT_MODELS": "haiku"}).models, ["claude-opus-4-1", "haiku"])
+        old = copilot.S
+        try:
+            copilot.S = copilot.Settings({})
+            self.assertEqual([copilot.next_model(m) for m in ("sonnet", "opus", "haiku", "other")],
+                             ["opus", "haiku", "sonnet", "sonnet"])
+            self.assertEqual(copilot.next_model(), "opus")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertIsNone(copilot.switch_model("opus"))        # the page saw another model: no change
+                self.assertEqual(copilot.S.model, "sonnet")
+                with copilot.E.lock:
+                    copilot.E.silent = 7
+                self.assertEqual(copilot.switch_model("sonnet"), "opus")
+            self.assertEqual((copilot.S.model, copilot.E.silent), ("opus", 0))
+            copilot.S = copilot.Settings({"MEETING_COPILOT_MODELS": "sonnet"})   # nothing to switch to
+            self.assertIsNone(copilot.switch_model("sonnet"))
+        finally:
+            copilot.S = old
+            copilot.E.silent = 0
+
     def test_metrics_and_monologue(self):
         lines = [line(1, "Others", 0, 10, "hi"), line(2, "You", 10, 60, "a b c d e?"),
                  line(3, "You", 60, 120, "f g h")]
@@ -6024,6 +6072,40 @@ class Live(unittest.TestCase):
 
     def turns(self):
         return [c for c in self.claude_calls() if "turn" in c]
+
+    @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
+    def test_silent_ai_notice_and_switch_model_button(self):
+        # the first model answers empty lists every round; after SILENT_ROUNDS of them with new speech the page
+        # says so, and "Switch AI model" starts a fresh process with the next model, which answers again
+        self.start(MEETING_COPILOT_SILENT_ROUNDS="2", MEETING_COPILOT_MODELS="sonnet, opus,haiku",
+                   FAKE_CLAUDE_SILENT_MODEL="sonnet")
+        m = self.state()["ai_model"]
+        self.assertEqual((m["current"], m["next"], m["silent_min"], m["show"]), ("sonnet", "opus", 2, False))
+        self.speak()
+        self.assertTrue(wait_for(lambda: len(self.turns()) >= 1), self.log())
+        self.add_line("Please avoid using AI tools during this interview.")
+        self.assertTrue(wait_for(lambda: (self.state() or {}).get("ai_model", {}).get("show"), 10), self.log())
+        st = self.state()
+        self.assertGreaterEqual(st["ai_model"]["silent"], 2)
+        self.assertEqual(st["say"], [])
+        self.assertIn("answered nothing for 2 rounds", self.log())
+        pid = self.spawns()[-1]["pid"]
+        self.assertEqual(self.post("/model", {"from": "haiku"}), 409)      # not the model now: nothing changes
+        self.assertEqual(self.post("/model", {"from": 3}), 409)
+        self.assertEqual(self.state()["ai_model"]["current"], "sonnet")
+        self.assertEqual(self.post("/model", {"from": "sonnet"}), 200)
+        m = self.state()["ai_model"]
+        self.assertEqual((m["current"], m["next"], m["silent"], m["show"]), ("opus", "haiku", 0, False))
+        self.assertEqual(self.post("/model", {"from": "sonnet"}), 409)     # a second click from an old page
+        self.assertTrue(wait_for(lambda: self.spawns()[-1]["pid"] != pid, 10), self.log())
+        argv = self.spawns()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "opus")
+        self.assertIn("suggestions model switched on the page: sonnet -> opus", self.log())
+        self.add_line("What would you do first?")
+        self.assertTrue(wait_for(lambda: (self.state() or {}).get("say"), 10), self.log())
+        self.assertEqual(self.turns()[-1]["pid"], self.spawns()[-1]["pid"])
+        self.assertIn("## ALREADY SHOWN", self.turns()[-1]["stdin"])          # a fresh one: seeded, no old turns
+        self.assertFalse(self.state()["ai_model"]["show"])
 
     def test_language_endpoint_auth_allow_list_state_and_restart(self):
         self.start(MEETING_COPILOT_LANGUAGE="Japanese")

@@ -64,6 +64,8 @@
   #lang.bad { border-color: var(--warn); }
   #aihost.out { color: var(--corr); }
   @media (pointer: coarse) { #lang { font-size: 16px; } }   /* iOS zooms into a smaller select */
+  #silent { display: none; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; }
+  #silent span { flex: 1 1 20ch; }
   #vision { display: none; gap: 12px; align-items: flex-start; flex-wrap: wrap; padding: 0 16px 8px; color: var(--dim); font-size: 12px; }
   #vision figure { margin: 0; }
   #vision img { display: block; max-width: 220px; max-height: 140px; border: 1px solid var(--line); border-radius: 6px; }
@@ -85,6 +87,11 @@
   <button id="pair" title="Show a code to log in another browser or device">Pair a device</button>
   <select id="lang" aria-label="Language" title="Language of the suggestions, facts and Look answers (from the next round)"></select>
 </header>
+
+<div id="silent" role="status">
+  <span id="silentmsg"></span>
+  <button id="model" title="Start a new AI with the next model in MEETING_COPILOT_MODELS, without the earlier conversation"></button>
+</div>
 
 <div id="campanel">
   <video id="camv" playsinline muted hidden></video>
@@ -171,6 +178,7 @@ async function refresh() {
   cameraUI(e, v);
   lookUI(e);
   langUI(e.language, langAt);
+  modelUI(e.ai_model);
   // MEETING_COPILOT_REMOTE: which machine runs the AI now (this Mac while the server does not answer)
   const rh = document.getElementById("aihost"), rm = e.remote;
   rh.style.display = rm ? "inline-block" : "none";
@@ -481,6 +489,33 @@ document.getElementById("lang").onchange = async ev => {
   sel.classList.toggle("bad", !ok);
   sel.title = ok ? "Language of the suggestions, facts and Look answers (from the next round)" : "did not work, try again";
   sel.blur();
+  refresh();
+};
+
+// ---- the AI answered nothing for ai_model.silent_min rounds in a row while people spoke (not "slow": it
+// answers, with empty lists): offer the next model in MEETING_COPILOT_MODELS, as a fresh AI
+let modelBusy = false, modelMsg = "";
+function modelUI(m) {
+  const box = document.getElementById("silent");
+  box.style.display = m && (m.show || modelMsg) ? "flex" : "none";
+  if (!m) return;
+  document.getElementById("silentmsg").textContent = modelMsg ||
+    `AI silent for ${m.silent} rounds while people speak (model: ${m.current}). It answers, but with nothing.`;
+  const b = document.getElementById("model");
+  b.disabled = modelBusy;
+  b.style.display = m.next && m.next !== m.current ? "inline-block" : "none";
+  b.textContent = modelBusy ? "Switching…" : `Switch AI model: ${m.current} → ${m.next}`;
+}
+document.getElementById("model").onclick = async () => {
+  const m = last.ai_model || {};
+  if (modelBusy || !m.current) return;
+  modelBusy = true; modelUI(m);
+  let r = null, d = {};
+  try { r = await post("/model", { from: m.current }); d = await r.json(); } catch {}
+  modelBusy = false;
+  modelMsg = r && r.ok ? `New AI on ${d.model}: the next answers come from it.`
+    : r && r.status === 409 ? `The model was already switched: now ${d.model || "?"}.` : "did not work, try again";
+  setTimeout(() => { modelMsg = ""; modelUI(last.ai_model); }, 6000);
   refresh();
 };
 

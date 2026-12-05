@@ -204,6 +204,8 @@ Every key:
 | `MEETING_COPILOT_NEXT_MEETING_ARM_MIN` | `0` | With `CONFIRM_AI=1`: minutes a "Turn on AI for the next meeting" click waits for a meeting to start. `0`: no limit, it waits until the next meeting (turn it off with the same button). Once the meeting starts, the click counts for the whole meeting |
 | `MEETING_COPILOT_ASSIST_S`, `_DATA_S`, `_POLL_S` | `25`, `45`, `5` | Intervals in seconds |
 | `MEETING_COPILOT_PERSISTENT_AI` | `1` | `1`: one kept-open `claude` process per meeting for the suggestions (see "The kept-open AI process"). `0`: a new `claude -p` per round |
+| `MEETING_COPILOT_SILENT_ROUNDS` | `5` | "AI silent" notice on the page: after this many suggestions rounds in a row where people spoke and the AI answered with empty lists (it answers, so this is not "slow"), the page says so and shows "Switch AI model". `0`: never |
+| `MEETING_COPILOT_MODELS` | `sonnet,opus,haiku` | The models "Switch AI model" goes through, in order, back to the first after the last. Each switch starts a fresh suggestions process with the next model, without the earlier conversation (seeded with the goals and the recent transcript, as after any replacement). `MEETING_COPILOT_MODEL` is where it starts. Until a restart; the fact search and Look keep their models |
 | `MEETING_COPILOT_AI_FIRST_BYTE_S`, `_AI_ROUND_S` | `6`, `10` | Watchdog of a suggestions round on the kept-open process: seconds to the API's first byte, and to the answer |
 | `MEETING_COPILOT_REMOTE` | empty (off) | The command that starts `claude` on another machine, e.g. `ssh myserver docker exec -i copilot-ai claude`: the AI calls run there, and here while it does not answer. See [Run the AI on a server](#run-the-ai-on-a-server) |
 | `MEETING_COPILOT_REMOTE_PATHS` | empty | `local=remote` folder pairs (separated by `:`) that map the search folders to their copies on that machine |
@@ -556,7 +558,9 @@ frame it answers), when the `claude` call started and ended, and how many images
 header shows `last answer 7.2 s · median 6.8 s, with image 9.1 s` (input to answer ready; the page checks
 for news every 2 s, so add up to 2 s to see it). Each meeting keeps a log, one JSON object per round, in
 `<data folder>/latency/<date>-meeting-<id>.jsonl` (also `from_speech_s`: from the end of the sentence, by
-Muesli's clock), and `meeting-copilot status` sums up the latest one.
+Muesli's clock label of the line, the time in Muesli's own transcript, plus the line's length; before 0.20.0
+it used the meeting's start time plus Muesli's seconds, which fall behind the clock, so it said ~100 s where
+the real figure was ~10 s), and `meeting-copilot status` sums up the latest one.
 
 `meeting-copilot bench [N] --yes` runs N rounds with the transcript only and N with a sample slide
 (`tools/sample-slide.jpg`) on the fake meeting, with the real `claude`, and prints the median and p90 of
