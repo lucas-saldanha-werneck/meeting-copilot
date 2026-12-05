@@ -42,6 +42,26 @@ const msg = (text, ok) => { const m = document.getElementById("msg"); m.textCont
 const post = (path, body) =>
   fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
+// Safari may leave a login cookie out of a page load (a reload after the http -> https redirect, a link from
+// another app) yet still send it on this page's own fetch: if /state answers, this browser is logged in
+// (the answer also renews the cookie so the next load carries it), so open the page again instead of asking
+// for a code. At most once a minute, so a cookie that still does not come with page loads never loops.
+const clean = () => {
+  const u = new URL(location.href);
+  u.searchParams.delete("token"); u.searchParams.delete("once");
+  // "/" + the path without its leading slashes: never "//other.site", which would leave this site
+  return "/" + u.pathname.replace(/^\/+/, "") + u.search;
+};
+(async () => {
+  try {
+    const last = Number(sessionStorage.getItem("mc_login_retry")) || 0;
+    if (Date.now() - last < 60000) return;
+    const r = await fetch("/state", { cache: "no-store" });
+    if (!r.ok) return;
+    sessionStorage.setItem("mc_login_retry", String(Date.now()));
+    location.replace(clean());
+  } catch {}
+})();
 document.getElementById("f").onsubmit = async ev => {
   ev.preventDefault();
   const code = document.getElementById("code").value.replace(/\D/g, "");
@@ -50,10 +70,7 @@ document.getElementById("f").onsubmit = async ev => {
   try { r = await post("/login", { code }); } catch { return msg("The copilot is not answering."); }
   if (r.ok) {
     // back to the address that was opened, without an old ?token= or ?once= in it
-    const u = new URL(location.href);
-    u.searchParams.delete("token"); u.searchParams.delete("once");
-    // "/" + the path without its leading slashes: never "//other.site", which would leave this site
-    return location.replace("/" + u.pathname.replace(/^\/+/, "") + u.search);
+    return location.replace(clean());
   }
   let e = {};
   try { e = await r.json(); } catch {}
