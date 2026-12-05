@@ -114,8 +114,8 @@
 </div>
 
 <section id="looksec">
-  <h2>Look</h2>
-  <form id="lookask"><input id="lookq" maxlength="1000" autocomplete="off" placeholder="Ask about what the camera sees"><button>Ask</button></form>
+  <h2>Ask</h2>
+  <form id="lookask"><input id="lookq" maxlength="1000" autocomplete="off" placeholder="Ask a question"><button>Ask</button></form>
   <div id="lookstat"></div>
   <div id="lookerr" hidden></div>
   <div class="list"></div>
@@ -468,17 +468,17 @@ function lookUI(e) {
   if (cam.stream && cam.mode === "look" && !lk.on) camStopLocal();   // stopped elsewhere (the Mac page)
   const items = lk.items || [];
   const sec = camEl("looksec");
-  sec.style.display = lk.enabled && (lk.on || items.length) ? "block" : "none";
-  camEl("lookask").style.display = lk.on && !onMac ? "flex" : "none";
+  sec.style.display = "block";   // the question field is always there; with Look off the answer is text only
+  camEl("lookq").placeholder = lk.on ? "Ask about what the camera sees" : "Ask a question";
   camEl("lookstat").innerHTML = (lk.on ? (lk.busy || lk.pending ? "looking…" : lk.deep ? "checking deeper…" :
-      `a new picture is looked at every ${lk.look_s || 10} s at most; or ask a question`) : "Look is off") +
+      `a new picture is looked at every ${lk.look_s || 10} s at most; or ask a question`) : (lk.busy || lk.pending ? "thinking…" : "")) +
     (lk.msg ? ` <span class="msg">${esc(lk.msg)}</span>` : "");
   list("looksec", items, it => (it.q ? `<div class="quote">${esc(it.q)}</div>` : "") +
     `<span class="kind ${esc(it.kind)}">${esc(it.kind)}</span>` +
     (it.deep ? `<span class="deeptag">${it.fixes ? "deep check: corrects the earlier answer" : "deep check"}</span>` : "") +
     `<span class="${it.superseded ? "old" : ""}">${esc(it.text)}</span>` +
     (it.superseded ? `<span class="deepnote"> (corrected below)</span>` : "") + `<small>${hhmm(it.ts)}</small>`,
-    lk.on ? "point the camera at something" : "nothing yet");
+    lk.on ? "point the camera at something" : "ask something above");
   const used = lk.on ? (lk.used || []) : [];
   const key = JSON.stringify(used);
   const box = camEl("lookused");
@@ -518,7 +518,7 @@ camEl("lookask").onsubmit = async ev => {
   if (!q) return;
   // the newest picture first, so it goes with the question (a frame that came too soon is skipped: the
   // last one is only a few seconds old)
-  if (cam.stream && cam.mode === "look") { try { await camGrab(true); } catch {} }
+  if (cam.stream && cam.mode === "look" && (last.look || {}).on) { try { await camGrab(true); } catch {} }
   let r = null;
   try { r = await post("/look/ask", { q }); } catch {}
   if (r && r.ok) {

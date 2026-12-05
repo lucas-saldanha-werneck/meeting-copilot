@@ -1958,6 +1958,38 @@ class LanHttps(unittest.TestCase):
                                           headers={"X-Enc-Ms": "9999999"})[0], 200)
         self.assertIsNone(copilot.FRAMES.items[-1]["enc_s"])
 
+    def test_ask_without_look_answers_from_text(self):
+        """0.23.0: the question field is always there; with Look off the answer is text only, no camera."""
+        copilot.S.claude = "/bin/true"
+        copilot.E.reset(None)
+        copilot.E.look_items, copilot.E.ask_busy = [], False
+        port = self.serve()
+        h = {"Content-Type": "application/json", "Origin": "https://copilot.local:8443"}
+
+        def post(body, auth=True):
+            return self.req(port, "/look/ask", "copilot.local:8443", h, "POST", json.dumps(body).encode(), auth=auth)
+        calls = []
+
+        def fake(system_prompt, message, model, **kw):
+            calls.append((message, model, kw))
+            return {"structured_output": {"items": [{"kind": "answer", "text": "Forty-two."}]}}
+        self.assertEqual(post({"q": "What is the answer?"}, auth=False)[0], 401)
+        self.assertEqual(post({"q": "  "})[0], 400)
+        with unittest.mock.patch.object(copilot, "run_claude", fake):
+            self.assertEqual(post({"q": "What is the answer?"})[0], 200)
+            self.assertTrue(wait_for(lambda: copilot.E.look_items and not copilot.E.ask_busy))
+        item = copilot.E.look_items[-1]
+        self.assertEqual((item["kind"], item["text"], item["q"]), ("answer", "Forty-two.", "What is the answer?"))
+        self.assertFalse(copilot.E.look_on)                  # the camera and Look were not turned on
+        self.assertIsNone(calls[0][2].get("images"))         # no picture
+        self.assertIn("What is the answer?", calls[0][0])
+        self.assertEqual(copilot.E.public()["look"]["items"][-1]["text"], "Forty-two.")
+        # no claude command: a clear refusal
+        copilot.S.claude = ""
+        code, _, body = self.req(port, "/look/ask", "copilot.local:8443", h, "POST", b'{"q": "hi"}')
+        self.assertEqual(code, 409)
+        self.assertIn(b"claude command not found", body)
+
     def test_look_needs_its_own_tap_and_no_meeting(self):
         copilot.S.claude = "/bin/true"                       # Look refuses to start without a claude command
         copilot.E.reset(None)                                # no meeting live
@@ -1969,7 +2001,6 @@ class LanHttps(unittest.TestCase):
         img = png_bytes(64, 48, (10, 120, 200))
         # before the tap: nothing kept, no question taken
         self.assertEqual(self.look_upload(port, img)[0], 409)
-        self.assertEqual(post("/look/ask", {"q": "what is this?"})[0], 409)
         self.assertEqual(copilot.FRAMES.items, [])
         self.assertEqual(post("/look", {"on": True}, auth=False)[0], 401)
         self.assertFalse(copilot.E.look_on)
