@@ -2257,7 +2257,7 @@ class PairingCode(unittest.TestCase):
         code, hdrs, body = self.login(port, right)
         self.assertEqual((code, body), (200, {"ok": True}))
         cookie = hdrs["Set-Cookie"]
-        for part in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=31536000"):
+        for part in ("HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=31536000"):
             self.assertIn(part, cookie)
         self.assertNotIn("Secure", cookie)                      # plain http on 127.0.0.1
         self.assertNotIn(self.TOK, cookie)                      # its own secret, not the page token
@@ -2284,6 +2284,66 @@ class PairingCode(unittest.TestCase):
         # `devices forget` logs every device out of the running copilot
         self.assertEqual(copilot.Devices(copilot.Path(path)).forget_all(), 1)
         self.assertEqual(self.req(port, "/state", c)[0], 401)
+
+    def test_old_strict_cookie_is_sent_again_as_lax(self):
+        # a browser paired before 0.21.3 holds a Strict cookie: /state sends it again as Lax (same name and
+        # value, the time it has left) once per browser per start, the page on every load
+        # (Safari left a Strict cookie out of a reload: a code again)
+        self.addCleanup(copilot.REISSUED.clear)
+        copilot.REISSUED.clear()
+        port = self.serve()
+        dev = self.device_cookie(self.login(port, self.open_code(port))[1])
+        c = {"Cookie": f"meeting_copilot_device={dev}", "User-Agent": "phone-1"}
+        code, hdrs, _ = self.req(port, "/state", c)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.device_cookie(hdrs), dev)
+        self.assertIn("SameSite=Lax", hdrs["Set-Cookie"])
+        age = int(re.search(r"Max-Age=(\d+)", hdrs["Set-Cookie"]).group(1))
+        self.assertTrue(copilot.DEVICE_MAX_AGE_S - 60 < age <= copilot.DEVICE_MAX_AGE_S, age)
+        self.assertNotIn("Secure", hdrs["Set-Cookie"])           # plain name, plain http: as it came
+        self.assertIsNone(self.req(port, "/state", c)[1]["Set-Cookie"])      # once per browser on /state
+        self.assertIsNotNone(self.req(port, "/state", {**c, "User-Agent": "phone-2"})[1]["Set-Cookie"])
+        self.assertEqual(self.device_cookie(self.req(port, "/", c)[1]), dev)  # every page load
+        # never the token cookie (no server-side expiry to keep), a cookie that did not log in, a Bearer script
+        self.assertIsNone(self.req(port, "/", {"Cookie": f"meeting_copilot_token={self.TOK}"})[1]["Set-Cookie"])
+        self.assertIsNone(self.req(port, "/state", {"Authorization": f"Bearer {self.TOK}"})[1]["Set-Cookie"])
+        self.assertIsNone(self.req(port, "/state", {"Cookie": "meeting_copilot_device=wrong"})[1]["Set-Cookie"])
+
+    def test_log_says_who_paired_and_why_a_login_page_was_shown(self):
+        self.addCleanup(copilot.LOGIN_LOGGED.clear)
+        copilot.LOGIN_LOGGED.clear()
+        port = self.serve()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dev = self.device_cookie(self.login(port, self.open_code(port))[1])
+            self.browse(port)
+            self.req(port, "/", {"Accept": "text/html", "Cookie": "meeting_copilot_device=wrong"})
+            copilot.DEVICES.forget_all()
+            self.req(port, "/", {"Accept": "text/html", "Cookie": f"meeting_copilot_device={dev}"})
+            self.req(port, "/state", {"Cookie": "meeting_copilot_device=wrong"})   # a poll: no line
+            for _ in range(3):                                   # the same again within a minute: no line
+                self.browse(port)
+            self.req(port, "/?once=nope", {"Accept": "text/html"})
+        log = out.getvalue()
+        self.assertIn("one-time link (?once=) used or expired", log)
+        self.assertIn("a device logged in with the pairing code (", log)
+        self.assertIn("via 127.0.0.1:4390 http)", log)
+        self.assertIn("login page shown to", log)
+        self.assertIn("the browser sent no login cookie", log)
+        self.assertEqual(log.count("unknown cookie"), 1)          # wrong, then forgotten: same reason, 1 line
+        self.assertEqual(log.count("login page shown"), 3)
+        self.assertEqual(log.count("the browser sent no login cookie"), 1)
+
+    def test_refusal_reasons(self):
+        d = copilot.DEVICES
+        s = d.add("x")
+        self.assertEqual(d.refusal(s), "")
+        self.assertIn("plain http page", d.refusal(s, plain_http=True))
+        h = d.add("y", plain_http=True)
+        self.assertIn("plain http cookie", d.refusal(h))
+        self.assertEqual(d.refusal(h, plain_http=True), "")
+        self.assertIn("unknown cookie", d.refusal("nope"))
+        self.assertEqual(d.refusal(""), "empty cookie")
 
     def test_expired_code_is_refused(self):
         port = self.serve()
@@ -5772,14 +5832,14 @@ class Live(unittest.TestCase):
             self.assertEqual(self.request(path, b'{"goal":"x"}', dict(o), auth=False)[0], 401, path)
             self.assertEqual(self.request(path + "?token=wrong", b'{"goal":"x"}', dict(o), auth=False)[0], 401)
         self.assertEqual(self.state()["goal"], "")
-        # ?token=<right> sets an HttpOnly SameSite=Strict cookie and redirects to the clean URL
+        # ?token=<right> sets an HttpOnly SameSite=Lax cookie and redirects to the clean URL
         code, hdrs, _ = self.raw(f"/?token={tok}")
         self.assertEqual(code, 303)
         self.assertEqual(hdrs["Location"], "/")
         cookie = hdrs["Set-Cookie"]
         self.assertIn(f"meeting_copilot_token={tok}", cookie)
         self.assertIn("HttpOnly", cookie)
-        self.assertIn("SameSite=Strict", cookie)
+        self.assertIn("SameSite=Lax", cookie)
         self.assertIn("Path=/", cookie)
         code, hdrs, _ = self.raw(f"/state?token={tok}")
         self.assertEqual((code, hdrs["Location"]), (303, "/state"))

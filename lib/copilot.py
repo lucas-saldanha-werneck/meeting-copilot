@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.21.2"
+__version__ = "0.21.3"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -190,6 +190,17 @@ LANGUAGE_LOCK = threading.Lock()   # the language file and S.language change tog
 CONTEXT_KEEP_S = 6 * 3600   # an older file is from another day: ignored
 CONTEXT_ON = False          # set by main(): code imported by the tests never writes the real file
 DEVICE_MAX_AGE_S = 365 * 24 * 3600
+# Login cookies (device and token) are SameSite=Lax, not Strict. Safari does not send a Strict cookie when
+# the page is reloaded after it was reached through http://copilot.local -> 302 -> https://copilot.local (the
+# usual way in: typing the name), nor on a link from another site or app: the page then asked for a code
+# again although the cookie was still there. Lax adds only top-level GET navigations; GET changes nothing
+# here, another site cannot read the answer (no CORS) nor frame it, and every POST still needs our own
+# Origin and Host (and Lax is never sent on a cross-site POST either).
+COOKIE_SAMESITE = "Lax"
+REISSUED: set[str] = set()   # device cookie + browser already sent again as Lax by /state (see Page._reissue)
+LOGIN_LOGGED: dict = {}      # (address, reason) -> when its "login page shown" line was last written
+COOKIE_LOCK = threading.Lock()   # REISSUED and LOGIN_LOGGED, from the request threads
+LOGIN_LOG_GAP_S = 60         # one "login page shown" line per address and reason a minute: no log flood
 DEVICE_V = 2                # devices.json records from 0.17.0 on (older ones must pair again: see Devices.ok)
 DEVICES_MAX = 50            # the oldest paired device is dropped beyond this
 _CODE_OK = re.compile(r"^[0-9]{6}$")
@@ -400,12 +411,38 @@ class Devices:
         cookies it gave out itself (and every other listener refuses those). A device paired before 0.17.0
         (no "v" in the file) is refused everywhere: it may have got its cookie over plain http, where anyone
         on the Wi-Fi could read it, and the file cannot tell. It pairs again once."""
-        if not secret or self.path is None:
-            return False
+        return not self.refusal(secret, plain_http)
+
+    def refusal(self, secret: str, plain_http: bool = False) -> str:
+        """Why ok() refuses this cookie (for the log), or "" when it is a paired device's cookie."""
+        if not secret:
+            return "empty cookie"
+        if self.path is None:
+            return "no devices file"
         h = _hash(secret)
         with self.lock:
-            return any(hmac.compare_digest(h, d["id"]) and d.get("v") == DEVICE_V
-                       and bool(d.get("http")) == plain_http for d in self._live(self._load()))
+            found = [d for d in self._load() if hmac.compare_digest(h, d["id"])]
+            if not found:
+                return ("unknown cookie (logged out by `devices forget`, dropped as the oldest of "
+                        f"{DEVICES_MAX}, or from another copilot)")
+            d = found[0]
+            if not self._live([d]):
+                return f"paired over {DEVICE_MAX_AGE_S // 86400} days ago"
+            if d.get("v") != DEVICE_V:
+                return "paired before 0.17.0"
+            if bool(d.get("http")) != plain_http:
+                return ("a plain http cookie, refused here" if d.get("http") else
+                        "an https cookie, refused on the plain http page")
+            return ""
+
+    def left(self, secret: str) -> int:
+        """Seconds this device cookie has left (DEVICE_MAX_AGE_S from its pairing), 0 when unknown."""
+        h = _hash(secret or "")
+        with self.lock:
+            for d in self._live(self._load()):
+                if hmac.compare_digest(h, d["id"]):
+                    return max(0, int(d["created"] + DEVICE_MAX_AGE_S - now()))
+        return 0
 
     def legacy(self) -> int:
         """How many saved devices were paired before 0.17.0 and must pair again (see ok)."""
@@ -5463,28 +5500,90 @@ class Page(BaseHTTPRequestHandler):
 
     def _authed(self) -> bool:
         """The token cookie, a paired device's cookie, the token as `Authorization: Bearer` (scripts), or this Mac
-        itself on the LAN listener (_mac_itself)."""
-        return (any(self._token_ok(v) for n in (TOKEN_COOKIE, SECURE_PREFIX + TOKEN_COOKIE) for v in self._cookies(n))
-                or any(DEVICES.ok(v, self._plain_lan) for n in (DEVICE_COOKIE, SECURE_PREFIX + DEVICE_COOKIE)
-                       for v in self._cookies(n))
-                or self._token_ok(self._bearer())
-                or self._mac_itself())
+        itself on the LAN listener (_mac_itself). A device cookie that worked is kept in self._device_cookie
+        (its exact name, value) for _reissue."""
+        self._device_cookie = None
+        if any(self._token_ok(v) for n in (TOKEN_COOKIE, SECURE_PREFIX + TOKEN_COOKIE) for v in self._cookies(n)):
+            return True
+        for n in (DEVICE_COOKIE, SECURE_PREFIX + DEVICE_COOKIE):
+            for v in self._cookies(n):
+                if DEVICES.ok(v, self._plain_lan):
+                    self._device_cookie = (n, v)
+                    return True
+        return self._token_ok(self._bearer()) or self._mac_itself()
 
     def _cookie(self, name: str, value: str) -> str:
         """Over https the cookie is Secure and has its own name (__Host-<name>): a browser never lets an http
         page overwrite a Secure cookie of the same name, so with one name, a phone that once logged in over
-        https could never log in again over http (https turned off, or the certificate gone): a login loop."""
-        cookie = f"{name}={value}; Path=/; Max-Age={DEVICE_MAX_AGE_S}; HttpOnly; SameSite=Strict"
+        https could never log in again over http (https turned off, or the certificate gone): a login loop.
+        SameSite: see COOKIE_SAMESITE."""
+        cookie = f"{name}={value}; Path=/; Max-Age={DEVICE_MAX_AGE_S}; HttpOnly; SameSite={COOKIE_SAMESITE}"
         return f"{SECURE_PREFIX}{cookie}; Secure" if self._https() else cookie
+
+    def _reissue(self, every_time: bool = False) -> dict:
+        """A Set-Cookie header that sends the device cookie that just worked again as SameSite=Lax: a browser
+        paired before 0.21.3 holds it as Strict, and Safari then asked for a code again on a reload
+        (COOKIE_SAMESITE). Sent on every page load, and on /state, which the open page polls (a same-origin
+        fetch, which carries even a Strict cookie), once per cookie and browser per start, so an open page is
+        fixed before its next reload with no new pairing. Same name and value, and only the time it has left
+        (never longer than its pairing allows), so nothing else changes. The token cookie is left alone."""
+        got = getattr(self, "_device_cookie", None)
+        if not got:
+            return {}
+        if not every_time:
+            key = _hash("\n".join((got[1], self._client_key(), self.headers.get("User-Agent", ""))))
+            with COOKIE_LOCK:
+                if key in REISSUED:
+                    return {}
+                if len(REISSUED) > 20 * DEVICES_MAX:   # bounded; at worst a cookie is sent once more
+                    REISSUED.clear()
+                REISSUED.add(key)
+        left = DEVICES.left(got[1])
+        if not left:
+            return {}
+        name, value = got
+        cookie = f"{name}={value}; Path=/; Max-Age={left}; HttpOnly; SameSite={COOKIE_SAMESITE}"
+        return {"Set-Cookie": f"{cookie}; Secure" if name.startswith(SECURE_PREFIX) else cookie}
+
+    def _listener(self) -> str:
+        """The address the browser used and how, for the log ("copilot.local https")."""
+        host = "".join(c if "!" <= c <= "~" else "?" for c in self.headers.get("Host", "")[:60])
+        return f"{host or '?'} {'https' if self._https() else 'http'}"
+
+    def _refusal(self) -> str:
+        """Why this request is not logged in, for the log line of a login page."""
+        why = []
+        for base in (DEVICE_COOKIE, TOKEN_COOKIE):
+            for n in (base, SECURE_PREFIX + base):
+                for v in self._cookies(n):
+                    r = (DEVICES.refusal(v, self._plain_lan) if base == DEVICE_COOKIE else
+                         "" if self._token_ok(v) else "not the page token (the token file was replaced?)")
+                    if r:
+                        why.append(f"{n}: {r}")
+        return "; ".join(why) or "the browser sent no login cookie"
 
     def _navigation(self) -> bool:
         """A browser opening a page (not a script, not the page's own fetch of /state)."""
         return (self.headers.get("Sec-Fetch-Mode", "").lower() == "navigate"
                 or "text/html" in self.headers.get("Accept", ""))
 
-    def _deny(self) -> None:
+    def _log_login_page(self, why: str) -> None:
+        """One log line for a login page: who, where, why. At most one per address and reason a minute, so
+        nobody who reaches the page can grow the log without bound."""
+        who, t = self._client_key(), now()
+        with COOKIE_LOCK:
+            if t - LOGIN_LOGGED.get((who, why), -LOGIN_LOG_GAP_S) < LOGIN_LOG_GAP_S:
+                return
+            if len(LOGIN_LOGGED) > 500:
+                LOGIN_LOGGED.clear()
+            LOGIN_LOGGED[(who, why)] = t
+        ua = self.headers.get("User-Agent", "")
+        print(f"{clock(t)} login page shown to {device_hint(ua)} at {who} via {self._listener()}: {why}", flush=True)
+
+    def _deny(self, why: str = "") -> None:
         if self.command == "GET" and self._navigation():
             # the login page only: no code is made and nothing shows on the Mac (only the Mac opens a code)
+            self._log_login_page(why or self._refusal())
             return self._send(401, LOGIN_PAGE.read_bytes(), "text/html; charset=utf-8")
         self._send(401, b"missing or wrong token: open the page in a browser and type the code shown on the "
                         b"Mac, or send the token as Authorization: Bearer\n", "text/plain; charset=utf-8")
@@ -5526,13 +5625,14 @@ class Page(BaseHTTPRequestHandler):
                 return self._send(302, b"", "text/plain", {"Location": "/setup"})
             return self._send(403, HTTP_OFF_MSG, "text/plain; charset=utf-8")
         if given is not None:
-            return self._clean_redirect(path) if self._token_ok(given) else self._deny()
+            return self._clean_redirect(path) if self._token_ok(given) else self._deny("wrong ?token=")
         if once is not None:
-            return self._clean_redirect(path) if PAIR.use_link(once) else self._deny()
+            return (self._clean_redirect(path) if PAIR.use_link(once) else
+                    self._deny("one-time link (?once=) used or expired"))
         if not self._authed():
             return self._deny()
         if path == "/":
-            return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8", self._reissue(every_time=True))
         if path == "/state":
             # ?wait=<gen>: held until something new arrives (CHANGES), at most STATE_WAIT_S, so a suggestion
             # shows at once; without it, at once
@@ -5542,7 +5642,8 @@ class Page(BaseHTTPRequestHandler):
                 seen = None
             gen = CHANGES.wait(seen, STATE_WAIT_S) if seen is not None else CHANGES.gen
             state = {**E.public(), "gen": gen}
-            return self._send(200, json.dumps(state, ensure_ascii=False).encode(), "application/json")
+            return self._send(200, json.dumps(state, ensure_ascii=False).encode(), "application/json",
+                              self._reissue())
         if path == "/frame":
             # a frame the page shows as "what the AI saw": by its id, only while it is kept
             try:
@@ -5637,7 +5738,9 @@ class Page(BaseHTTPRequestHandler):
             except OSError as ex:
                 error(f"saving the paired device: {ex}")
                 return self._json(500, {"error": "could not save this device on the Mac"})
-            print(f"{clock(now())} a device logged in with the pairing code", flush=True)
+            who = f"{device_hint(self.headers.get('User-Agent', ''))} at {self._client_key()}"
+            print(f"{clock(now())} a device logged in with the pairing code ({who} via {self._listener()})",
+                  flush=True)
             return self._json(200, {"ok": True}, {"Set-Cookie": self._cookie(DEVICE_COOKIE, secret)})
         if result == "device_used_up":
             return self._json(429, {"error": DEVICE_USED_UP_MSG})
