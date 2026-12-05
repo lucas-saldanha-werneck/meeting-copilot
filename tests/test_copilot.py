@@ -1853,6 +1853,48 @@ class LanHttps(unittest.TestCase):
         self.use(CAMERA="0")
         self.assertEqual(self.upload(port, img)[0], 409)
 
+    def test_mic_button_and_reports(self):
+        """0.22.0: any device asks for the microphone, the Mac's page reports it held; /state says which state."""
+        port = self.serve()
+        h = {"Content-Type": "application/json", "Origin": "https://copilot.local:8443"}
+
+        def post(body, auth=True):
+            return self.req(port, "/mic", "copilot.local:8443", h, "POST", json.dumps(body).encode(), auth=auth)[0]
+        mic = lambda: copilot.E.public()["mic"]
+        self.assertTrue(mic()["show"])
+        self.assertEqual(mic()["state"], "off")
+        self.assertEqual(post({"on": True, "meeting": 7}, auth=False), 401)
+        self.assertEqual(post({"on": True, "meeting": 8}), 409)
+        self.assertEqual(post({"on": True, "meeting": True}), 409)
+        self.assertEqual(post({"on": True, "meeting": 7}), 200)
+        self.assertEqual((mic()["on"], mic()["state"]), (True, "opening"))
+        self.assertEqual(post({"held": False, "error": "asking"}), 200)
+        self.assertEqual(mic()["state"], "asking")
+        self.assertEqual(post({"held": False, "error": "denied"}), 200)
+        self.assertEqual(mic()["state"], "denied")
+        self.assertEqual(post({"held": False, "error": "<script>"}), 200)   # an unknown code is not kept
+        self.assertEqual(mic()["state"], "opening")
+        self.assertEqual(post({"held": True}), 200)
+        self.assertEqual(mic()["state"], "open")
+        copilot.E.mic_since -= copilot.MIC_WAIT_S + 1
+        copilot.E.mic_held = False
+        copilot.E.mic_at = 0.0
+        self.assertEqual(mic()["state"], "waiting")      # no page on the Mac answers
+        self.assertEqual(post({"on": False}), 200)
+        self.assertEqual((mic()["on"], mic()["state"]), (False, "off"))
+        # a report with the microphone not wanted changes nothing
+        self.assertEqual(post({"held": True}), 200)
+        self.assertEqual(mic()["state"], "off")
+        # a call app on screen: no button, and a tap is refused
+        copilot.E.mic_app = "zoom.us"
+        self.assertFalse(mic()["show"])
+        self.assertEqual(post({"on": True, "meeting": 7}), 409)
+        copilot.E.mic_app = ""
+        # MIC=0 in the settings: hidden and refused
+        self.use(MIC="0")
+        self.assertFalse(mic()["show"])
+        self.assertEqual(post({"on": True, "meeting": 7}), 409)
+
     def test_camera_toggle(self):
         port = self.serve()
         h = {"Content-Type": "application/json", "Origin": "https://copilot.local:8443"}
@@ -3204,6 +3246,87 @@ class Vision(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["capture"])
         self.assertEqual(calls[0][1:3], ["-x", "-m"])
         self.assertNotIn("-l", calls[0])
+
+    # -------------------------------------------------------------- microphone (0.22.0)
+
+    def mic_on(self, t=1000.0):
+        copilot.E.mic_for, copilot.E.mic_since = 7, t
+        copilot.E.mic_held, copilot.E.mic_at, copilot.E.mic_was_held = True, t, True
+
+    def test_mic_stays_with_no_call_app_and_checks_every_5_s(self):
+        self.set_windows(MEETING_WINDOWS[:2])             # no meeting window
+        self.mic_on()
+        w = copilot.MicWatcher()
+        w.tick(1000)
+        first = len(self.sc_calls())
+        self.assertGreater(first, 0)                      # it looked at the windows
+        copilot.E.mic_held, copilot.E.mic_at = True, 1004
+        w.tick(1004)
+        self.assertEqual(len(self.sc_calls()), first)     # not again before 5 s
+        w.tick(1005)
+        self.assertGreater(len(self.sc_calls()), first)
+        self.assertEqual(copilot.E.mic_for, 7)
+        self.assertEqual(copilot.E.mic_app, "")
+        self.assertTrue(copilot.E.public()["mic"]["show"])
+
+    def test_mic_closes_when_a_call_app_appears(self):
+        self.set_windows(MEETING_WINDOWS[:2])
+        self.mic_on()
+        w = copilot.MicWatcher()
+        w.tick(1000)
+        self.assertEqual(copilot.E.mic_for, 7)
+        self.set_windows(MEETING_WINDOWS)                 # Zoom Meeting opens
+        w.tick(1003)
+        self.assertEqual(copilot.E.mic_for, 7)            # not looked at yet (every 5 s)
+        w.tick(1006)
+        self.assertIsNone(copilot.E.mic_for)
+        self.assertEqual(copilot.E.mic_app, "zoom.us")
+        self.assertFalse(copilot.E.public()["mic"]["show"])
+        # the Zoom window closes: the button is back
+        self.set_windows(MEETING_WINDOWS[:2])
+        w.tick(1012)
+        self.assertEqual(copilot.E.mic_app, "")
+        self.assertTrue(copilot.E.public()["mic"]["show"])
+
+    def test_mic_closes_when_the_recording_ends_or_the_page_goes(self):
+        self.set_windows(MEETING_WINDOWS[:2])
+        self.mic_on()
+        w = copilot.MicWatcher()
+        copilot.E.meeting = None                           # the Muesli recording ended
+        w.tick(1001)
+        self.assertIsNone(copilot.E.mic_for)
+        self.assertFalse(copilot.E.mic_on())
+        # the next meeting does not inherit it
+        self.mic_on()
+        self.meeting(8)
+        w.tick(1002)
+        self.assertIsNone(copilot.E.mic_for)
+        # the page on the Mac stops answering (it was holding it)
+        self.meeting(7)
+        self.mic_on()
+        w.tick(1000 + copilot.MIC_HELD_S - 1)
+        self.assertEqual(copilot.E.mic_for, 7)
+        w.tick(1000 + copilot.MIC_HELD_S + 1)
+        self.assertIsNone(copilot.E.mic_for)
+        # asked but never held (no page open on the Mac yet): stays, the page says "waiting"
+        self.mic_on()
+        copilot.E.mic_held, copilot.E.mic_at, copilot.E.mic_was_held = False, 0.0, False
+        w.tick(1100)
+        self.assertEqual(copilot.E.mic_for, 7)
+
+    def test_mic_closes_after_the_time_limit(self):
+        self.set_windows(MEETING_WINDOWS[:2])
+        self.settings(MIC_MAX_S="3600")
+        self.mic_on(1000.0)
+        w = copilot.MicWatcher()
+        copilot.E.mic_at = 4500.0
+        w.tick(4500)
+        self.assertEqual(copilot.E.mic_for, 7)
+        copilot.E.mic_at = 4601.0
+        w.tick(4601)
+        self.assertIsNone(copilot.E.mic_for)
+        self.assertEqual(copilot.S.mic_max_s, 3600.0)
+        self.assertEqual(self.settings().mic_max_s, 10800.0)    # the default: 3 h
 
     def test_pick_meeting_window(self):
         pick = copilot.pick_meeting_window
