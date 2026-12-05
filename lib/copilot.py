@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.21.4"
+__version__ = "0.21.5"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1341,8 +1341,8 @@ SCHEMA_LOOK_DEEP = {
 def language_text() -> str:
     if not S.language:
         return ""
-    return (f"Write every item in {S.language}, whatever language the meeting uses "
-            "(keep the word EMPTY as is).")
+    return (f"Write every item in {S.language}, whatever language the meeting uses or the earlier items "
+            "use (keep the word EMPTY as is).")
 
 
 def language_options() -> list[dict]:
@@ -1429,29 +1429,59 @@ def context_text() -> str:
     return "## About the user (from their context file)\n" + S.context if S.context else ""
 
 
-def personalize(prompt: str, sources: str | None = None) -> str:
+def personalize(prompt: str, sources: str | None = None, language_last: bool = True,
+                tail_language: bool = True) -> str:
     """Add your language and context file (MEETING_COPILOT_LANGUAGE, MEETING_COPILOT_CONTEXT_FILE), and for
     the fact search the sources: in place of {language} / {context} / {sources} when the prompt has them,
-    else at the end. One pass, so a placeholder inside your context text is never filled again."""
+    else at the end. One pass, so a placeholder inside your context text is never filled again. The firm
+    "write every item in X" order always closes the prompt (also when the prompt has {language}), unless
+    language_last is False (assist_prompt keeps your prompt as written). tail_language False too: the caller adds
+    the order itself, after what it appends (assist_system)."""
     values = {"language": S.language or "the language the meeting is using", "context": context_text()}
     if sources is not None:
         values["sources"] = sources
     tail = []
     if sources and "{sources}" not in prompt:
         tail.append("You can:\n" + sources)
-    if S.language and "{language}" not in prompt:
+    if S.language and "{language}" not in prompt and tail_language:
         tail.append(language_text())
     if S.context and "{context}" not in prompt:
         tail.append(context_text())
     if sources is not None and S.language and "{language}" in prompt:
         # the fact search's "nothing found" word must not be translated (is_empty reads it)
-        tail.append("Keep the word EMPTY in English, as is.")
+        empty_note = "Keep the word EMPTY in English, as is."
+        if language_last and "{language}" in prompt:
+            tail.append(language_text())   # placed in the middle: the firm order still closes the prompt
+        tail.append(empty_note)            # and the EMPTY word stays the very last thing
+    elif language_last and S.language and "{language}" in prompt:
+        tail.append(language_text())
     prompt = PLACEHOLDER_RE.sub(lambda m: values.get(m.group(0)[1:-1], m.group(0)), prompt)
     return prompt + "".join(f"\n{t}\n" for t in tail)
 
 
 def assist_prompt() -> str:
-    return personalize(S.prompt or PROMPT_ASSIST)
+    return personalize(S.prompt or PROMPT_ASSIST, language_last=False)
+
+
+def assist_system(images: bool, fmt: bool = False) -> str:
+    """The suggestions system prompt: your prompt, the picture note, the answer format, and last the firm
+    language order (the last thing the AI reads, so earlier cards in another language do not win)."""
+    base = personalize(S.prompt or PROMPT_ASSIST, language_last=False, tail_language=False)
+    return (base + (IMAGES_NOTE if images else "") + (ASSIST_FORMAT if fmt else "")
+            + (f"\n{language_text()}\n" if S.language else ""))
+
+
+def lang_line() -> str:
+    note = language_note()
+    return "\n" + note if note else ""
+
+
+def language_note() -> str:
+    """One line for each round's message, beside the already-shown items: they may be in another language."""
+    if not S.language:
+        return ""
+    return (f"(The items above may be in another language. Write every new item, and every \"replaces\" "
+            f"item, in {S.language}.)")
 
 
 def data_prompt(remote: bool = False) -> str:
@@ -2676,7 +2706,7 @@ class AssistSession:
     @staticmethod
     def system_prompt() -> str:
         """The system prompt a process started now gets (your language, context, prompt and picture setup)."""
-        return assist_prompt() + (IMAGES_NOTE if vision_configured() else "") + ASSIST_FORMAT
+        return assist_system(vision_configured(), fmt=True)
 
     def cmd(self, prompt: str, remote: bool = False, model: str | None = None) -> list[str]:
         args = ["-p", "--model", model or S.model,
@@ -2830,14 +2860,14 @@ class AssistSession:
         upto = max((f["id"] for f in lines), default=self.sent_upto)
         if seed:
             return (f"{snap['ctx']}\n\n## ALREADY SHOWN\n" + ("\n".join(f"- {j}" for j in snap["shown"]) or "(nothing)")
-                    + "\n\n" + transcript(lines, snap["seen"])), upto
+                    + lang_line() + "\n\n" + transcript(lines, snap["seen"])), upto
         parts = [now_line()]
         if snap["gsig"] != self.goals_sent:
             parts.append("The user changed the objective or the goals; goal numbers now refer to this list:\n"
                          + (snap["goals"] or "(no goals)"))
         if snap.get("say_cards"):   # ids for "replaces": the AI never saw them in its own earlier answers
             parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n"
-                         + "\n".join(f"- {j}" for j in snap["say_cards"]))
+                         + "\n".join(f"- {j}" for j in snap["say_cards"]) + lang_line())
         new = recent([f for f in lines if f["id"] > self.sent_upto])
         parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
         return "\n\n".join(parts), upto
@@ -3058,9 +3088,9 @@ def assist_round(queued: float | None = None) -> None:
                 r = {}
         else:
             msg = (f"{ctx}\n\n## ALREADY SHOWN\n" + ("\n".join(f"- {j}" for j in shown) or "(nothing)")
-                   + "\n\n" + transcript(lines, seen))
+                   + lang_line() + "\n\n" + transcript(lines, seen))
             timing["sent"] = round(_mono() - timing["q"], 2)
-            out = run_claude(assist_prompt() + (IMAGES_NOTE if frames else ""), msg, S.model,
+            out = run_claude(assist_system(bool(frames)), msg, S.model,
                              schema=SCHEMA_ASSIST, images=frames, timing=timing)
             cost = out.get("total_cost_usd")
             r = structured(out)
@@ -3680,7 +3710,7 @@ def fact_tools(msg: str) -> tuple[str, dict]:
 
 def data_message(lines: list[dict], seen: int, shown: list[str], ctx: str) -> str:
     return (f"{ctx}\n\n## ALREADY SHOWN\n" + ("\n".join(f"- {j}" for j in shown) or "(nothing)")
-            + "\n\n" + transcript(lines, seen))
+            + lang_line() + "\n\n" + transcript(lines, seen))
 
 
 def data_round(queued: float | None = None) -> None:
@@ -4265,6 +4295,7 @@ def look_round(queued: float | None = None) -> None:
             fr["label"] = f"Picture: phone camera at {clock(fr['ts'])} ({', '.join(tags)})"
         def build_msg(already: list[str]) -> str:
             return (now_line() + "\n\n## ALREADY SHOWN\n" + ("\n".join(f"- {j}" for j in already) or "(nothing)")
+                    + lang_line()
                     + "\n\n## QUESTION\n" + (question or "(none: give insights or next steps only if useful)")
                     + ("" if frames else "\n\n(No picture yet: answer the question from the text alone, or say "
                                           "that a picture is needed.)"))

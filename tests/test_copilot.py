@@ -679,6 +679,50 @@ class Config(unittest.TestCase):
         finally:
             copilot.S = old
 
+    def test_language_order_closes_the_system_prompt_even_with_the_placeholder(self):
+        old = copilot.S
+        try:
+            copilot.S = copilot.Settings({"MEETING_COPILOT_LANGUAGE": "Brazilian Portuguese"})
+            for custom in (None, "Short phrases in {language}.\n{context}"):
+                copilot.S.prompt = custom
+                for images in (False, True):
+                    sp = copilot.assist_system(images, fmt=True)
+                    self.assertTrue(sp.rstrip().endswith(copilot.language_text()), custom)
+                    self.assertEqual(sp.count("Write every item in Brazilian Portuguese"), 1)
+                    self.assertIn("or the earlier items use", sp)
+                    self.assertLess(sp.index(copilot.ASSIST_FORMAT), sp.index("Write every item in"))
+            self.assertTrue(copilot.AssistSession.system_prompt().rstrip().endswith(copilot.language_text()))
+            # fact search and Look prompts close with it too, with a {language} placeholder as well
+            copilot.S.data_prompt = "Facts in {language}. {sources}"
+            self.assertTrue(copilot.data_prompt().rstrip().endswith(
+                copilot.language_text() + "\n\nKeep the word EMPTY in English, as is."))
+            self.assertTrue(copilot.personalize("Look in {language}.").rstrip().endswith(copilot.language_text()))
+            copilot.S = copilot.Settings({})
+            self.assertEqual(copilot.assist_system(False), copilot.PROMPT_ASSIST)   # no language: unchanged
+        finally:
+            copilot.S = old
+
+    def test_round_messages_tell_the_ai_the_shown_items_may_be_in_another_language(self):
+        old = copilot.S
+        try:
+            sess = type(copilot.SESSION)()
+            sess.sent_upto = 0
+            snap = {"lines": [], "seen": 0, "shown": ["[s1] Fix the date."], "ctx": "c", "goals": "",
+                    "gsig": sess.goals_sent, "say_cards": ["[s1] Fix the date."]}
+            copilot.S = copilot.Settings({"MEETING_COPILOT_LANGUAGE": "Brazilian Portuguese"})
+            for seed in (True, False):
+                msg = sess._message(snap, seed)[0]
+                self.assertIn("may be in another language", msg)
+                self.assertIn('every "replaces" item, in Brazilian Portuguese', msg)
+                self.assertLess(msg.index("[s1] Fix the date."), msg.index("may be in another language"))
+            self.assertIn("may be in another language", copilot.data_message([], 0, ["x"], "c"))
+            copilot.S = copilot.Settings({})
+            for seed in (True, False):
+                self.assertNotIn("another language", sess._message(snap, seed)[0])
+            self.assertNotIn("another language", copilot.data_message([], 0, ["x"], "c"))
+        finally:
+            copilot.S = old
+
     def test_language_choices_allow_list_and_file(self):
         old = (copilot.S, copilot.CONTEXT_ON)
         copilot.CONTEXT_ON = True
@@ -950,7 +994,8 @@ class Config(unittest.TestCase):
     def test_built_in_prompts_unchanged_with_language_and_context(self):
         ctx = self.write("me.md", "I am Ana.")
         self.with_settings({"MEETING_COPILOT_CONTEXT_FILE": ctx, "MEETING_COPILOT_LANGUAGE": "Spanish"})
-        tail = ("\nWrite every item in Spanish, whatever language the meeting uses (keep the word EMPTY as is).\n"
+        tail = ("\nWrite every item in Spanish, whatever language the meeting uses or the earlier items use "
+                "(keep the word EMPTY as is).\n"
                 "\n## About the user (from their context file)\nI am Ana.\n")
         self.assertEqual(copilot.assist_prompt(), copilot.PROMPT_ASSIST + tail)
         self.assertEqual(copilot.data_prompt(), copilot.PROMPT_DATA.format(sources="") + tail)
@@ -979,7 +1024,7 @@ class Config(unittest.TestCase):
         self.assertEqual(copilot.data_prompt(),
                          "Find facts in Spanish.\nSources:\n" + copilot.data_sources_text()
                          + "\n## About the user (from their context file)\nI am Ana.\nNothing: EMPTY."
-                         + "\nKeep the word EMPTY in English, as is.\n")
+                         + "\n" + copilot.language_text() + "\n\nKeep the word EMPTY in English, as is.\n")
         self.assertEqual(copilot.assist_prompt(), copilot.PROMPT_ASSIST + "\n" + copilot.language_text() + "\n"
                          + "\n" + copilot.context_text() + "\n", "the suggestions prompt is untouched")
         # nothing placed: sources, language and context go to the end, in that order
@@ -995,7 +1040,7 @@ class Config(unittest.TestCase):
         p = self.write("data.md", "Answer in {language}. If nothing, EMPTY.")
         self.with_settings({"MEETING_COPILOT_DATA_PROMPT_FILE": p, "MEETING_COPILOT_LANGUAGE": "Spanish"})
         self.assertEqual(copilot.data_prompt(), "Answer in Spanish. If nothing, EMPTY.\n"
-                                                "Keep the word EMPTY in English, as is.\n")
+                                                + copilot.language_text() + "\n\nKeep the word EMPTY in English, as is.\n")
         self.with_settings({"MEETING_COPILOT_DATA_PROMPT_FILE": p})  # no language set: nothing to keep
         self.assertEqual(copilot.data_prompt(), "Answer in the language the meeting is using. If nothing, EMPTY.")
         a = self.write("assist.md", "say and ask in {language}.")
@@ -5761,7 +5806,9 @@ class Live(unittest.TestCase):
         self.assertTrue(wait_for(lambda: (self.state() or {}).get("say")), self.log())
         a = [c for c in self.claude_calls() if is_assist(c)][0]["argv"]
         prompt = a[a.index("--append-system-prompt") + 1]
-        self.assertEqual(prompt, "MY PROMPT: give say and ask in Spanish." + copilot.ASSIST_FORMAT)
+        self.assertEqual(prompt, "MY PROMPT: give say and ask in Spanish." + copilot.ASSIST_FORMAT
+                         + "\nWrite every item in Spanish, whatever language the meeting uses or the earlier items "
+                         "use (keep the word EMPTY as is).\n")
         self.assertNotIn("live meeting copilot", prompt)
         self.assertNotIn("note: prompt file", self.log())
 
