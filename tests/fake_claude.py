@@ -98,6 +98,9 @@ def stream_mode():
         text = "Sorry, I cannot help with that." if first_time(os.environ.get("FAKE_CLAUDE_BAD_ONCE")) \
             else json.dumps({"say": [], "ask": [], "corrections": [], "goals_covered": []}) if silent \
             else "```json\n" + json.dumps(SUGGESTIONS) + "\n```"
+        if os.environ.get("FAKE_CLAUDE_SCRIPT"):   # one reply per turn (the last one repeats): a JSON list
+            script = json.load(open(os.environ["FAKE_CLAUDE_SCRIPT"]))
+            text = json.dumps(script[min(turn, len(script)) - 1])
         emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
         emit({"type": "result", "subtype": "success", "is_error": False, "result": text, "num_turns": 1,
               "usage": {"input_tokens": 4, "cache_read_input_tokens": per_turn * turn,

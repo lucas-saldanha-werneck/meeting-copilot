@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.21.3"
+__version__ = "0.21.4"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1131,7 +1131,10 @@ Rules:
 - 0 to 2 items per list. Silence is normal: empty list when the user does not need help.
 - Each item in say, ask and corrections ties to something in the NEW part. BEFORE is only context.
 - Short sentences (max. 20 words), first person, in the language the meeting is using.
-- Never repeat or rephrase an item from the ALREADY SHOWN list.
+- Never repeat or rephrase an item from the ALREADY SHOWN list, with one exception: a say item on the list
+  starts with an id like [s3] (on later turns the same ids come under "SAY THIS NOW ON THE USER'S SCREEN"). When a new say item is about the SAME subject as one of them (a better or
+  updated way to say it), give it as {"text": ..., "replaces": "s3"} and it takes that item's place on the
+  user's screen. A new subject has no "replaces". One card per subject.
 """
 
 PROMPT_DATA = """You are a silent fact assistant in the user's live meeting.
@@ -1153,7 +1156,12 @@ Output:
 SCHEMA_ASSIST = {
     "type": "object",
     "properties": {
-        "say": {"type": "array", "items": {"type": "string"}},
+        "say": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"text": {"type": "string"},
+                           "replaces": {"type": "string",
+                                        "description": "id like s3 of a SHOWN say item on the same subject; omit for a new subject"}},
+            "required": ["text"]}},
         "ask": {"type": "array", "items": {"type": "string"}},
         "corrections": {
             "type": "array",
@@ -1513,7 +1521,9 @@ class State:
         self.last_id = 0
         self.goal = ""
         self.goals: list[dict] = []       # {text, covered}
-        self.say: list[dict] = []         # {text, ts}
+        self.say: list[dict] = []         # {text, ts, id}: id "s1", "s2"... is what a later answer names in "replaces"
+        self.say_seq = 0
+        self.say_gone: list[str] = []     # texts a replacement took off the page: they do not come back as new cards
         self.ask: list[dict] = []
         self.corrections: list[dict] = []  # {quote, problem, suggestion, ts}
         self.data: list[dict] = []        # {markdown, ts}
@@ -2428,6 +2438,47 @@ def similar(a: str, b: str) -> bool:
     return a == b or SequenceMatcher(None, a, b).ratio() > 0.72
 
 
+def say_ids() -> None:
+    """Gives every shown say item an id (items from a saved session have none). Call with E.lock held."""
+    for d in E.say:
+        if not d.get("id"):
+            E.say_seq += 1
+            d["id"] = f"s{E.say_seq}"
+
+
+def apply_say(items, ts: float) -> None:
+    """Puts the "say" of an answer on the page. An item is a string or {"text", "replaces": id}: with the id of
+    a shown say item (same subject) it takes that card's place as the newest one (one card per subject, the
+    latest wording); otherwise it is a new card unless it nearly repeats one shown. Two changes at most.
+    Call with E.lock held."""
+    say_ids()
+    done, used = 0, set()
+    for it in items or []:
+        if done >= 2:
+            break
+        rid = ""
+        if isinstance(it, dict):
+            rid, it = str(it.get("replaces") or "").strip().strip("[]").strip(), it.get("text")
+        text = str(it or "").strip()
+        if not text:
+            continue
+        if any(similar(text, g) for g in E.say_gone[-30:]):
+            continue
+        old = next((d for d in E.say if rid and d["id"] == rid and rid not in used), None)
+        if old is not None:
+            if similar(text, old["text"]) or any(similar(text, d["text"]) for d in E.say if d is not old):
+                continue
+            used.add(rid)
+            E.say_gone.append(old["text"])
+            E.say.remove(old)
+            E.say.append({"text": text, "ts": ts, "id": old["id"]})
+            done += 1
+        elif not any(similar(text, d["text"]) for d in E.say):
+            E.say_seq += 1
+            E.say.append({"text": text, "ts": ts, "id": f"s{E.say_seq}"})
+            done += 1
+
+
 def fresh(items: list[str], shown: list[dict]) -> list[str]:
     out = []
     for it in items:
@@ -2565,7 +2616,7 @@ CREDIT = Credit()
 # --json-schema costs a second one (measured 2.2 s against 2.6 s per round, 12 of 12 parsed in both).
 ASSIST_FORMAT = (
     "\nAnswer with ONE JSON object and nothing else (no prose, no code fence), with exactly these keys: "
-    '{"say": [string], "ask": [string], "corrections": [{"quote": string, "problem": string, '
+    '{"say": [{"text": string, "replaces": string (optional)}], "ask": [string], "corrections": [{"quote": string, "problem": string, '
     '"suggestion": string}], "goals_covered": [integer]}. Keep every item short: about 20 words at most.\n'
     "Each new user message brings only what was said since the previous one; the earlier messages are the "
     "meeting so far. Never repeat an item you already gave.\n")
@@ -2784,6 +2835,9 @@ class AssistSession:
         if snap["gsig"] != self.goals_sent:
             parts.append("The user changed the objective or the goals; goal numbers now refer to this list:\n"
                          + (snap["goals"] or "(no goals)"))
+        if snap.get("say_cards"):   # ids for "replaces": the AI never saw them in its own earlier answers
+            parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n"
+                         + "\n".join(f"- {j}" for j in snap["say_cards"]))
         new = recent([f for f in lines if f["id"] > self.sent_upto])
         parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
         return "\n\n".join(parts), upto
@@ -2966,10 +3020,12 @@ def assist_round(queued: float | None = None) -> None:
         E.assist_failed = True   # until it answers: a failing AI is not called again within ASSIST_LINE_S
         lines = list(E.lines)
         seen = E.assist_seen
-        shown = [d["text"] for d in E.say[-15:] + E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
+        say_ids()
+        say_cards = [f"[{d['id']}] {d['text']}" for d in E.say[-15:]]
+        shown = say_cards + [d["text"] for d in E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
         ctx = meeting_context()
         goals_sent = [m["text"] for m in E.goals]   # the numbers in the answer refer to this list
-        snap = {"lines": lines, "seen": seen, "shown": shown, "ctx": ctx, "goals": goals_text(),
+        snap = {"lines": lines, "seen": seen, "shown": shown, "say_cards": say_cards, "ctx": ctx, "goals": goals_text(),
                 "gsig": (E.goal.strip(), goals_sent)}
         frames_seen = E.frames_seen
         sources = vision_sources()
@@ -3042,8 +3098,7 @@ def assist_round(queued: float | None = None) -> None:
             for fr in used:
                 if fr["id"] > frames_seen:
                     E.frames_used[fr["source"]] = E.frames_used.get(fr["source"], 0) + 1
-        for t in fresh(r.get("say", []) or [], E.say):
-            E.say.append({"text": t, "ts": ts})
+        apply_say(r.get("say"), ts)
         for t in fresh(r.get("ask", []) or [], E.ask):
             E.ask.append({"text": t, "ts": ts})
         for c in (r.get("corrections", []) or [])[:2]:
