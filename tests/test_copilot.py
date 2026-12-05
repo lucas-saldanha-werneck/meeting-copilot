@@ -694,7 +694,8 @@ class Config(unittest.TestCase):
             self.assertTrue(copilot.AssistSession.system_prompt().rstrip().endswith(copilot.language_text()))
             # fact search and Look prompts close with it too, with a {language} placeholder as well
             copilot.S.data_prompt = "Facts in {language}. {sources}"
-            self.assertTrue(copilot.data_prompt().rstrip().endswith(copilot.language_text()))
+            self.assertTrue(copilot.data_prompt().rstrip().endswith(
+                copilot.language_text() + "\n\nKeep the word EMPTY in English, as is."))
             self.assertTrue(copilot.personalize("Look in {language}.").rstrip().endswith(copilot.language_text()))
             copilot.S = copilot.Settings({})
             self.assertEqual(copilot.assist_system(False), copilot.PROMPT_ASSIST)   # no language: unchanged
