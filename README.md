@@ -507,6 +507,21 @@ needed. On by default when `MEETING_COPILOT_CAMERA=1` (`MEETING_COPILOT_LOOK=1` 
   leaving the page or locking the phone while it shows live video, or the copilot stopping), whatever
   `KEEP_FRAMES` says. Answers stay on the page until the next tap on Look; they are not saved with any meeting.
 
+## Open microphone
+
+Muesli warns "signal lost" (and a future auto-stop could end the recording) when no app uses the microphone. With
+no call app open, a live meeting gets an **Open microphone** button: the copilot page **on this Mac** (in Chrome)
+holds the microphone open with `getUserMedia`. Nothing is recorded, played or sent, and the copilot does not
+transcribe: Muesli keeps recording and transcribing. On a phone the button is a remote control: it asks the Mac's
+page to open the microphone (a copilot page must be open in Chrome on the Mac).
+
+- The first time, Chrome asks for the microphone for the page: choose "Allow while visiting the site". The
+  page shows that message until you do.
+- It closes by itself when the Muesli recording ends, when a call window is found (the list used for the screen:
+  Zoom, Teams, FaceTime, Webex, a Slack huddle, a Meet/Teams tab; `MEETING_COPILOT_SCREEN_APPS` adds more), when
+  the page on the Mac closes, after 3 h (`MEETING_COPILOT_MIC_MAX_S`), or with the button.
+- `MEETING_COPILOT_MIC=0` hides the button.
+
 ## Run the AI on a server
 
 On a busy Mac every new `claude -p` can take more than 10 s just to start (in one meeting the Mac's load was

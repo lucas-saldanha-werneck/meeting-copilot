@@ -254,6 +254,11 @@
 # More apps whose windows count as the meeting, comma-separated: an app name as macOS
 # shows it, or a word in the window title. Empty: only the built-in list.
 #MEETING_COPILOT_SCREEN_APPS=
+# 1: the "Open microphone" button: the copilot page on this Mac holds the microphone open (nothing
+# is recorded or sent) so Muesli sees an app on it when no call app is open. 0 hides it. Default: 1.
+#MEETING_COPILOT_MIC=1
+# Seconds after which the held microphone is closed by itself. Default: 10800 (3 h).
+#MEETING_COPILOT_MIC_MAX_S=10800
 # 1: keep the frames on disk after the meeting ends (in <data folder>/frames). Default: 0
 # (deleted when the meeting ends; never written into the saved session).
 #MEETING_COPILOT_KEEP_FRAMES=0

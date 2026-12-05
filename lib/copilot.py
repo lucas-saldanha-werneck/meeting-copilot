@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.21.5"
+__version__ = "0.22.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1067,6 +1067,14 @@ class Settings:
             self.notices.append(f"MEETING_COPILOT_SCREEN_S is not a number, using 30: {g('SCREEN_S')}")
             self.screen_s = 30.0
         self.screen_apps = [w.strip().lower() for w in g("SCREEN_APPS").split(",") if w.strip()]
+        # MIC: the "Open microphone" button. The copilot's own page on this Mac holds the microphone open (nothing is
+        # recorded or sent) so Muesli sees an app on it when no call app is; MIC=0 hides the button.
+        self.mic = _on(g("MIC", "1"))
+        try:
+            self.mic_max_s = max(60.0, float(g("MIC_MAX_S", "10800")))
+        except ValueError:
+            self.notices.append(f"MEETING_COPILOT_MIC_MAX_S is not a number, using 10800: {g('MIC_MAX_S')}")
+            self.mic_max_s = 10800.0
         self.keep_frames = _on(g("KEEP_FRAMES", "0"))
         self.screencapture = _tool(g("SCREENCAPTURE"), "screencapture")
         self.sips = _tool(g("SIPS"), "sips")
@@ -1529,6 +1537,15 @@ class State:
         self.camera_for: int | None = None   # CAMERA: the meeting id the phone camera is on for
         self.camera_last = 0.0               # when the last camera frame arrived
         self.camera_msg = ""
+        # MIC: the meeting id the microphone is wanted for (set by a tap on any device), when, and what the Mac's
+        # page last said: held (it has the microphone open), why not (err), when it said so
+        self.mic_for: int | None = None
+        self.mic_since = 0.0
+        self.mic_held = False
+        self.mic_err = ""
+        self.mic_at = 0.0
+        self.mic_was_held = False
+        self.mic_app = ""                    # the call app found on screen ("" = none), checked by MicWatcher
         # LOOK: the phone camera with no meeting; kept apart from the meeting (reset never touches it)
         self.look_on = False
         self.look_gen = 0                    # a new number at each start: an answer for an older run is dropped
@@ -1588,6 +1605,27 @@ class State:
         limit = S.next_arm_s
         return self.ai_for == "next" and (limit <= 0 or now() - self.ai_next_at <= limit)
 
+    def mic_on(self) -> bool:
+        """Is the microphone wanted for the live meeting? Call with the lock held."""
+        return bool(S.mic and self.meeting is not None and self.mic_for == self.meeting["id"])
+
+    def mic_public(self) -> dict:
+        """What the page shows for the microphone button. Call with the lock held.
+        state: off | opening (asked, the Mac's page has not answered yet) | waiting (no answer for MIC_WAIT_S: the
+        page is not open on the Mac) | asking (Chrome asks for the permission) | denied | error | open."""
+        on, t = self.mic_on(), now()
+        fresh = t - self.mic_at <= MIC_HELD_S
+        state = "off"
+        if on:
+            if self.mic_held and fresh:
+                state = "open"
+            elif self.mic_err and fresh:
+                state = self.mic_err
+            else:
+                state = "opening" if t - self.mic_since <= MIC_WAIT_S else "waiting"
+        return {"enabled": S.mic, "show": S.mic and self.meeting is not None and not self.mic_app,
+                "on": on, "state": state, "app": self.mic_app}
+
     def public(self, full: bool = False) -> dict:
         """The page state. full=True: every item (for the saved session), not only the latest."""
         def last(items, n):
@@ -1623,6 +1661,7 @@ class State:
                     "used": self.vision_used, "used_at": self.vision_used_at,
                     "frames_used": dict(self.frames_used),
                 },
+                "mic": self.mic_public(),
                 "look": {
                     "enabled": S.look, "on": S.look and self.look_on, "look_s": S.look_s,
                     "camera_s": S.look_camera_s, "busy": QL.busy, "msg": self.look_msg,
@@ -4647,6 +4686,73 @@ class ScreenWatcher:
         return True
 
 
+MIC_HELD_S = 150.0     # the Mac's page repeats "held" every 10 s; a hidden tab's timers can slow to once a minute
+MIC_WAIT_S = 8.0       # asked and no answer from a page on the Mac for this long: say the page is not open there
+MIC_APP_S = 5.0        # how often MicWatcher looks for a call app
+
+
+def mic_stop(why: str) -> None:
+    """The microphone is not wanted any more (the page on the Mac lets go at its next state)."""
+    with E.lock:
+        was = E.mic_for is not None
+        E.mic_for, E.mic_held, E.mic_err, E.mic_was_held = None, False, "", False
+    if was:
+        print(f"{clock(now())} microphone: closed ({why})", flush=True)
+        CHANGES.bump()
+
+
+class MicWatcher:
+    """Closes the microphone the copilot holds for Muesli when it is no use: the Muesli recording ended, a call
+    app (Zoom, Teams, Meet...) is on screen and holds the microphone itself, the page on the Mac went away, or
+    MIC_MAX_S passed. Looks for a call app every MIC_APP_S while a meeting is live. tick() is called about every
+    second; tests call it with their own clock."""
+
+    def __init__(self) -> None:
+        self.checked = 0.0
+
+    def tick(self, t: float) -> None:
+        with E.lock:
+            mid = (E.meeting or {}).get("id")
+            wanted, since = E.mic_for, E.mic_since
+            held, at, was = E.mic_held, E.mic_at, E.mic_was_held
+        if not S.mic or mid is None:
+            with E.lock:
+                E.mic_app = ""
+            self.checked = 0.0
+            if wanted is not None:
+                mic_stop("the Muesli recording ended" if mid is None else "off in the settings")
+            return
+        if wanted is not None and wanted != mid:
+            return mic_stop("another meeting")
+        if wanted is not None and t - since > S.mic_max_s:
+            return mic_stop(f"{S.mic_max_s / 3600:g} h limit")
+        if wanted is not None and was and not (held and t - at <= MIC_HELD_S):
+            return mic_stop("the page on the Mac went away")
+        if not self.checked or t - self.checked >= MIC_APP_S:
+            self.checked = t
+            try:
+                w = pick_meeting_window(list_windows(), S.screen_apps)
+            except Exception:   # no osascript (not a Mac), no permission: no call app seen, the button stays
+                w = None
+            app = str((w or {}).get("owner") or "")
+            with E.lock:
+                changed, E.mic_app = E.mic_app != app, app
+            if changed:
+                CHANGES.bump()
+            if app and wanted is not None:
+                mic_stop(f"{app} is open and holds the microphone")
+
+
+def mic_loop() -> None:
+    w = MicWatcher()
+    while True:
+        try:
+            w.tick(now())
+        except Exception as ex:
+            error(f"microphone: {ex}")
+        time.sleep(1)
+
+
 def screen_loop() -> None:
     w = ScreenWatcher()
     while True:
@@ -6051,6 +6157,7 @@ class Page(BaseHTTPRequestHandler):
             code, left, _ = PAIR.get_or_create()   # someone logged in (or the Mac's `meeting-copilot code`)
             return self._json(200, {"code": code, "expires_in": left})
         stop_look = False
+        mic_changed = False
         with E.lock:
             if path == "/context":
                 E.goal = str(body.get("goal", ""))[:2000]
@@ -6072,6 +6179,35 @@ class Page(BaseHTTPRequestHandler):
                     E.screen_for, E.screen_msg = mid, ""
                 else:
                     return self._send(409, b"meeting changed", "text/plain")
+            elif path == "/mic":
+                # {"on": true, "meeting": <id shown on the page>}: hold the microphone open for this meeting (the
+                # page on the Mac does it; a phone only asks); {"on": false}: let go.
+                # {"held": true|false, "error": "asking"|"denied"|"error"|""}: what the page on the Mac reports
+                # about the microphone it was asked for.
+                mid = body.get("meeting")
+                if not S.mic:
+                    return self._send(409, b"the microphone button is off in the settings (MEETING_COPILOT_MIC=1)",
+                                      "text/plain")
+                if "held" in body:
+                    if E.mic_on():
+                        err = body.get("error")
+                        was = (E.mic_held, E.mic_err)
+                        E.mic_held = body.get("held") is True
+                        E.mic_err = err if err in ("asking", "denied", "error") and not E.mic_held else ""
+                        E.mic_at = now()
+                        E.mic_was_held = E.mic_was_held or E.mic_held
+                        if (E.mic_held, E.mic_err) != was:
+                            print(f"{clock(now())} microphone: {'open on the Mac' if E.mic_held else E.mic_err or 'let go'}",
+                                  flush=True)
+                elif body.get("on") is not True:
+                    E.mic_for, E.mic_held, E.mic_err, E.mic_was_held = None, False, "", False
+                elif E.mic_app:
+                    return self._send(409, f"{E.mic_app} is open and holds the microphone".encode(), "text/plain")
+                elif isinstance(mid, int) and not isinstance(mid, bool) and E.meeting and mid == E.meeting["id"]:
+                    E.mic_for, E.mic_since, E.mic_held, E.mic_err, E.mic_was_held = mid, now(), False, "", False
+                else:
+                    return self._send(409, b"meeting changed", "text/plain")
+                mic_changed = True
             elif path == "/camera":
                 # {"on": true, "meeting": <id shown on the page>}: the phone camera sends frames for this meeting
                 mid = body.get("meeting")
@@ -6103,6 +6239,8 @@ class Page(BaseHTTPRequestHandler):
                 save_context()
             else:
                 return self._send(404, b"", "text/plain")
+        if mic_changed:
+            CHANGES.bump()   # the page on the Mac opens or lets go of the microphone at once
         if stop_look:
             look_stop("the meeting camera was turned on")
         if path == "/ai":   # start (warm up) or close the kept-open AI process now, not at the next poll
@@ -6492,6 +6630,8 @@ def main(argv=None) -> None:
         threading.Thread(target=look_loop, daemon=True).start()
         print(f"look mode available (a round at most every {S.look_s:g} s once you tap Look on the page)",
               flush=True)
+    if S.mic:
+        threading.Thread(target=mic_loop, daemon=True).start()
     if S.screen:
         threading.Thread(target=screen_loop, daemon=True).start()
         print(f"screen capture available ({S.screen_mode}, every {S.screen_s:g} s once you turn it on for a "

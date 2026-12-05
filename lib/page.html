@@ -45,11 +45,13 @@
   .x { float: right; background: none; color: var(--dim); padding: 0 4px; }
   #ai { display: none; }
   #ai.ask { background: var(--say); color: var(--bg); font-weight: 600; }
-  #screen, #camera, #look { display: none; }
+  #screen, #camera, #look, #mic { display: none; }
   #campanel { display: none; gap: 12px; align-items: flex-start; flex-wrap: wrap; padding: 0 16px 8px; color: var(--dim); font-size: 12px; }
   #camv { max-width: 220px; max-height: 140px; border: 2px solid #ff9a9a; border-radius: 6px; background: #000; }
   #campanel .on { color: #ff9a9a; font-weight: 600; }
-  #screen.on, #camera.on, #look.on { background: #3a1214; color: #ff9a9a; font-weight: 600; }
+  #micmsg { display: none; margin: 8px 16px 0; color: var(--dim); font-size: 12px; }
+  #micmsg.warn { color: var(--corr); }
+  #screen.on, #camera.on, #look.on, #mic.on { background: #3a1214; color: #ff9a9a; font-weight: 600; }
   #look:not(.on) { background: var(--data); color: var(--bg); font-weight: 600; }
   #looksec { display: none; margin: 12px 16px 0; }
   #looksec h2 { color: var(--data); }
@@ -90,6 +92,7 @@
   <button id="screen" title="Send the meeting window to the AI every 30 s or so, for this meeting only"></button>
   <button id="camera" title="Send frames from this phone's camera to the AI for this meeting, until you stop it"></button>
   <button id="look" title="Point this phone's camera at something (the Mac screen, a paper) and get insights and answers about it; no meeting needed"></button>
+  <button id="mic" title="Hold this Mac's microphone open (nothing is recorded or sent) so Muesli keeps an app on it when no call app is open; closes when the Muesli recording ends"></button>
   <button id="pair" title="Show a code to log in another browser or device">Pair a device</button>
   <select id="lang" aria-label="Language" title="Language of the suggestions, facts and Look answers (from the next round)"></select>
 </header>
@@ -98,6 +101,8 @@
   <span id="silentmsg"></span>
   <button id="model" title="Start a new AI with the next model in MEETING_COPILOT_MODELS, without the earlier conversation"></button>
 </div>
+
+<div id="micmsg" role="status"></div>
 
 <div id="campanel">
   <video id="camv" playsinline muted hidden></video>
@@ -175,7 +180,7 @@ async function refresh(wait) {
   document.getElementById("title").textContent = e.meeting ? e.meeting.title : "";
   // the Mac was updated while this page stayed open (the page itself is never cached: Cache-Control no-store):
   // load the new page, but never while the camera runs (a reload would stop Look)
-  if (e.version && pageVersion && e.version !== pageVersion && !cam.stream) { location.reload(); return; }
+  if (e.version && pageVersion && e.version !== pageVersion && !cam.stream && !mic.stream) { location.reload(); return; }
   pageVersion = pageVersion || e.version;
   last = e;
   screenWake(!!e.live);
@@ -190,6 +195,7 @@ async function refresh(wait) {
   sb.className = v.screen_on ? "on" : "";
   if (!screenMsg) sb.textContent = v.screen_on ? "Screen shared with AI · stop" : "Share screen with AI";
   cameraUI(e, v);
+  micUI(e);
   lookUI(e);
   langUI(e.language, langAt);
   modelUI(e.ai_model);
@@ -385,6 +391,72 @@ function cameraUI(e, v) {
   camEl("campanel").style.display = (live && v.camera_on) || lookOn || cam.stream || cam.msg ? "flex" : "none";
   camPaint();
 }
+
+// ---- microphone: the page on the Mac holds it open (getUserMedia, nothing is recorded or sent) while the copilot
+// says so; any other device's button only asks. The Mac's state is reported back (held, or why not).
+const mic = { stream: null, busy: false, denied: false, retryAt: 0, beat: 0 };
+const micReport = (held, error) => post("/mic", { held, error: error || "" }, true).catch(() => {});
+function micRelease(report) {
+  const s = mic.stream; mic.stream = null;
+  if (s) { s.getTracks().forEach(t => { t.onended = null; t.stop(); }); if (report) micReport(false); }
+}
+async function micOpen() {
+  mic.busy = true;
+  const ask = setTimeout(() => micReport(false, "asking"), 2500);   // no answer yet: Chrome is asking for the permission
+  try {
+    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) throw new Error("no microphone access in this page");
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+    clearTimeout(ask);
+    if (!(last.mic || {}).on) { s.getTracks().forEach(t => t.stop()); }   // let go while it was opening
+    else {
+      mic.stream = s; mic.beat = Date.now();
+      s.getAudioTracks().forEach(t => { t.onended = () => { if (mic.stream === s) { mic.stream = null; micReport(false, "error"); } }; });
+      micReport(true);
+    }
+  } catch (ex) {
+    clearTimeout(ask);
+    const no = ex && (ex.name === "NotAllowedError" || ex.name === "SecurityError");
+    if (no) mic.denied = true; else mic.retryAt = Date.now() + 10000;
+    micReport(false, no ? "denied" : "error");
+  }
+  mic.busy = false;
+}
+const MIC_TEXT = {
+  opening: [false, "Opening the microphone…", "Asked the Mac to open its microphone…"],
+  waiting: [true, "The page on the Mac did not answer.", "The Mac did not answer: open this copilot page in Chrome on the Mac and keep it open."],
+  asking: [true, "Chrome is asking for the microphone: choose “Allow while visiting the site”.", "Chrome on the Mac is asking for the microphone: allow it there (“Allow while visiting the site”)."],
+  denied: [true, "The microphone is blocked for this page: allow it in the site settings (lock icon in the address bar), then tap again.", "The microphone is blocked for the page on the Mac: allow it in Chrome's site settings there, then tap again."],
+  error: [true, "The microphone could not be opened.", "The microphone could not be opened on the Mac."],
+  open: [false, "Microphone open (nothing is recorded or sent). It closes when the Muesli recording ends.", "Microphone open on the Mac (nothing is recorded or sent). It closes when the Muesli recording ends."],
+};
+function micUI(e) {
+  const m = e.mic || {}, b = document.getElementById("mic"), t = document.getElementById("micmsg");
+  b.style.display = m.enabled && (m.show || m.on) ? "inline-block" : "none";
+  b.className = m.on ? "on" : "";
+  if (!micMsg) b.textContent = m.on ? "Microphone on · close" : "Open microphone";
+  const row = m.on ? MIC_TEXT[m.state] : null;
+  t.style.display = row ? "block" : "none";
+  t.className = row && row[0] ? "warn" : "";
+  if (row) t.textContent = onMac ? row[1] : row[2];
+  // this page is on the Mac: hold the microphone while the copilot wants it, let go as soon as it does not
+  if (!(m.enabled && m.on && onMac)) { micRelease(!m.on); mic.denied = false; mic.retryAt = 0; return; }
+  if (mic.stream) { if (Date.now() - mic.beat >= 10000) { mic.beat = Date.now(); micReport(true); } }
+  else if (!mic.busy && !mic.denied && Date.now() >= mic.retryAt) micOpen();
+}
+let micMsg = "";
+document.getElementById("mic").onclick = async () => {
+  const on = !(last.mic || {}).on;
+  if (on) { mic.denied = false; mic.retryAt = 0; }
+  let ok = false;
+  try { ok = (await post("/mic", { on, meeting: last.meeting ? last.meeting.id : null })).ok; } catch {}
+  if (!ok) {
+    micMsg = "did not work, try again";
+    document.getElementById("mic").textContent = micMsg;
+    setTimeout(() => micMsg = "", 2500);
+  }
+  refresh();
+};
+window.addEventListener("pagehide", () => { if (mic.stream) { micRelease(false); micReport(false); } });
 
 // ---- Look: the camera with no meeting; insights and answers about what it sees, newest first
 let lookMsg = "";
@@ -639,7 +711,9 @@ document.getElementById("save").onclick = async () => {
   for (;;) {
     let ok = false;
     try { ok = await refresh(true); } catch {}
-    await new Promise(res => setTimeout(res, ok ? 50 : 2000));
+    // holding the microphone: no timer between two polls (a hidden tab slows timers to once a minute, and the
+    // microphone must be let go within seconds); the Mac holds each poll up to 2 s itself
+    if (!(ok && mic.stream)) await new Promise(res => setTimeout(res, ok ? 50 : 2000));
   }
 })();
 </script>
