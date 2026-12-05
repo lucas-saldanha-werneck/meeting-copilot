@@ -1023,7 +1023,7 @@ class Config(unittest.TestCase):
         self.assertEqual(copilot.data_prompt(),
                          "Find facts in Spanish.\nSources:\n" + copilot.data_sources_text()
                          + "\n## About the user (from their context file)\nI am Ana.\nNothing: EMPTY."
-                         + "\nKeep the word EMPTY in English, as is.\n\n" + copilot.language_text() + "\n")
+                         + "\n" + copilot.language_text() + "\n\nKeep the word EMPTY in English, as is.\n")
         self.assertEqual(copilot.assist_prompt(), copilot.PROMPT_ASSIST + "\n" + copilot.language_text() + "\n"
                          + "\n" + copilot.context_text() + "\n", "the suggestions prompt is untouched")
         # nothing placed: sources, language and context go to the end, in that order
@@ -1039,8 +1039,7 @@ class Config(unittest.TestCase):
         p = self.write("data.md", "Answer in {language}. If nothing, EMPTY.")
         self.with_settings({"MEETING_COPILOT_DATA_PROMPT_FILE": p, "MEETING_COPILOT_LANGUAGE": "Spanish"})
         self.assertEqual(copilot.data_prompt(), "Answer in Spanish. If nothing, EMPTY.\n"
-                                                "Keep the word EMPTY in English, as is.\n\n"
-                                                + copilot.language_text() + "\n")
+                                                + copilot.language_text() + "\n\nKeep the word EMPTY in English, as is.\n")
         self.with_settings({"MEETING_COPILOT_DATA_PROMPT_FILE": p})  # no language set: nothing to keep
         self.assertEqual(copilot.data_prompt(), "Answer in the language the meeting is using. If nothing, EMPTY.")
         a = self.write("assist.md", "say and ask in {language}.")

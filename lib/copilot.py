@@ -1449,9 +1449,12 @@ def personalize(prompt: str, sources: str | None = None, language_last: bool = T
         tail.append(context_text())
     if sources is not None and S.language and "{language}" in prompt:
         # the fact search's "nothing found" word must not be translated (is_empty reads it)
-        tail.append("Keep the word EMPTY in English, as is.")
-    if language_last and S.language and "{language}" in prompt:
-        tail.append(language_text())   # placed in the middle: the firm order still closes the prompt
+        empty_note = "Keep the word EMPTY in English, as is."
+        if language_last and "{language}" in prompt:
+            tail.append(language_text())   # placed in the middle: the firm order still closes the prompt
+        tail.append(empty_note)            # and the EMPTY word stays the very last thing
+    elif language_last and S.language and "{language}" in prompt:
+        tail.append(language_text())
     prompt = PLACEHOLDER_RE.sub(lambda m: values.get(m.group(0)[1:-1], m.group(0)), prompt)
     return prompt + "".join(f"\n{t}\n" for t in tail)
 
@@ -1463,7 +1466,8 @@ def assist_prompt() -> str:
 def assist_system(images: bool, fmt: bool = False) -> str:
     """The suggestions system prompt: your prompt, the picture note, the answer format, and last the firm
     language order (the last thing the AI reads, so earlier cards in another language do not win)."""
-    return (personalize(S.prompt or PROMPT_ASSIST, language_last=False, tail_language=False) + (IMAGES_NOTE if images else "") + (ASSIST_FORMAT if fmt else "")
+    base = personalize(S.prompt or PROMPT_ASSIST, language_last=False, tail_language=False)
+    return (base + (IMAGES_NOTE if images else "") + (ASSIST_FORMAT if fmt else "")
             + (f"\n{language_text()}\n" if S.language else ""))
 
 
@@ -1476,8 +1480,8 @@ def language_note() -> str:
     """One line for each round's message, beside the already-shown items: they may be in another language."""
     if not S.language:
         return ""
-    return (f"(The items above may be in another language, from before the language changed. "
-            f"Write every new item, and every \"replaces\" item, in {S.language}.)")
+    return (f"(The items above may be in another language. Write every new item, and every \"replaces\" "
+            f"item, in {S.language}.)")
 
 
 def data_prompt(remote: bool = False) -> str:
