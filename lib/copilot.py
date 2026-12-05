@@ -1487,6 +1487,7 @@ class State:
         self.last_assist = 0.0
         self.last_data = 0.0
         self.assist_seen = 0              # last line the suggestions AI has seen
+        self.assist_failed = False        # the last suggestions round failed or was dropped: ASSIST_S before the next
         self.data_seen = 0
         self.last_warning = 0.0
         self.muted: set[str] = set()
@@ -2925,6 +2926,7 @@ def assist_round(queued: float | None = None) -> None:
         mid = (E.meeting or {}).get("id")
         if not E.ai_allowed(mid):
             return
+        E.assist_failed = True   # until it answers: a failing AI is not called again within ASSIST_LINE_S
         lines = list(E.lines)
         seen = E.assist_seen
         shown = [d["text"] for d in E.say[-15:] + E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
@@ -2994,6 +2996,7 @@ def assist_round(queued: float | None = None) -> None:
         if not still_wanted(mid):
             return
         E.assist_seen = max((f["id"] for f in lines), default=seen)
+        E.assist_failed = False
         count_silent(lines, seen, r, model, ts)
         if used:
             E.frames_seen = max(E.frames_seen, max(fr["id"] for fr in used))
@@ -4846,8 +4849,7 @@ def wait_muesli(db: Path, sig: tuple, timeout: float) -> None:
         left = end - _mono()
         if left <= 0:
             return
-        if LOOP_WAKE.wait(min(WATCH_STEP_S, left)):
-            LOOP_WAKE.clear()
+        if LOOP_WAKE.wait(min(WATCH_STEP_S, left)):   # cleared by the loop at the start of its next pass
             return
         if muesli_sig(db) != sig:
             return
@@ -4870,9 +4872,10 @@ def read_new_lines(con: sqlite3.Connection, meeting_id: int) -> None:
 def assist_due(t: float) -> bool:
     """A suggestions round is due: a new transcript line since the last round and ASSIST_LINE_S since the last
     one started, or a new screen/camera frame (a slide that changed during a silence) and ASSIST_S since the
-    last one started. Both AI modes use it."""
+    last one started (ASSIST_S for the line too after a round that failed). Both AI modes use it."""
     gap = t - E.last_assist
-    if E.last_id > E.assist_seen and gap >= S.assist_line_s:
+    # after a failed or dropped round, ASSIST_S as before: a fast-failing AI is not retried in a tight loop
+    if E.last_id > E.assist_seen and gap >= (max(S.assist_line_s, S.assist_s) if E.assist_failed else S.assist_line_s):
         return True
     mid = (E.meeting or {}).get("id")
     sources = vision_sources()
@@ -4912,7 +4915,9 @@ def next_round(t: float) -> str | None:
 
 def loop(db: Path) -> None:
     while True:
+        LOOP_WAKE.clear()      # here, not after the wait: a call that ends during this pass still wakes the next
         sig = muesli_sig(db)   # before the read: a line Muesli writes during it wakes the next one at once
+        read_ok = False
         try:
             con = open_db(db)
             try:
@@ -4952,6 +4957,7 @@ def loop(db: Path) -> None:
             finally:
                 con.close()
             clear_read_errors()
+            read_ok = True
         except Exception as ex:  # database busy, WAL, full disk, etc.: try again next time
             error(f"{READ_ERROR}{ex}")
 
@@ -4968,7 +4974,10 @@ def loop(db: Path) -> None:
             ai_reconcile()   # AI turned off, the next-meeting click expired, a process that died: catch up
         except Exception as ex:
             error(f"AI process: {ex}")
-        wait_muesli(db, sig, S.poll_s)
+        if read_ok:
+            wait_muesli(db, sig, S.poll_s)
+        else:   # a read that failed waits the whole POLL_S, not each Muesli write (no error line 10 times a second)
+            time.sleep(S.poll_s)
 
 # ---------------------------------------------------------------- local server
 

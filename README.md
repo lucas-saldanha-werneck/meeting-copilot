@@ -565,11 +565,11 @@ it used the meeting's start time plus Muesli's seconds, which fall behind the cl
 the real figure was ~10 s; the label itself can be ~2 s early, so it reads a little high), and
 `meeting-copilot status` sums up the latest one.
 
-Where the seconds go, from the end of a sentence to "Say this" on the page (measured 05/12/2026 on a
+Where the seconds go, from the end of a sentence to "Say this" on the page (measured 2026-12-05 on a
 MacBook Air with Muesli 0.8.6 and test sentences played through the speakers): Muesli cuts the live audio
 in pieces of 3-5 s and writes a piece's line about 1 s after it closes, so a line lands 1-5 s after the
 sentence ends (median about 3 s); the copilot reads it within 0.1 s (up to `POLL_S` before 0.21.0); the
-round starts at once with `ASSIST_LINE_S=0` (it waited for `ASSIST_S`: median 3.4 s with `ASSIST_S=6`);
+round starts at once with `ASSIST_LINE_S=0` (after a failed round it waits `ASSIST_S`; before 0.21.0 it waited for `ASSIST_S`: median 3.4 s with `ASSIST_S=6`);
 the AI answers in about 2 s; the page shows it at once (up to 2 s before 0.21.0). Muesli's own wait
 (the 3-5 s pieces) is fixed in Muesli; its live partial text only goes to its own window, not to the
 database.

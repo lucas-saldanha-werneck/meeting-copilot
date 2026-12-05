@@ -6959,8 +6959,10 @@ class FastSayThis(unittest.TestCase):
         self.addCleanup(setattr, copilot, "S", old_s)
         self.addCleanup(setattr, copilot, "E", old_e)
         copilot.E = copilot.State()
-        copilot.LOOP_WAKE.clear()
-        self.addCleanup(copilot.LOOP_WAKE.clear)
+        # a fresh event: a round left running by an earlier test cannot wake these waits
+        wake = unittest.mock.patch.object(copilot, "LOOP_WAKE", threading.Event())
+        wake.start()
+        self.addCleanup(wake.stop)
 
     def test_assist_line_s_defaults_to_assist_s(self):
         copilot.S = copilot.Settings({"MEETING_COPILOT_ASSIST_S": "6"})
@@ -7021,7 +7023,16 @@ class FastSayThis(unittest.TestCase):
             t = time.monotonic()
             copilot.wait_muesli(db, copilot.muesli_sig(db), 10)
             self.assertLess(time.monotonic() - t, 3)
-            self.assertFalse(copilot.LOOP_WAKE.is_set())
+
+    def test_a_failed_round_waits_assist_s_before_the_next(self):
+        copilot.S = copilot.Settings({"MEETING_COPILOT_ASSIST_S": "6", "MEETING_COPILOT_ASSIST_LINE_S": "0"})
+        e = copilot.E
+        e.last_assist, e.last_id, e.assist_seen = 1000.0, 4, 3
+        e.assist_failed = True                         # claude failed fast: the line is still unanswered
+        self.assertFalse(copilot.assist_due(1000.5))   # not retried in a tight loop
+        self.assertTrue(copilot.assist_due(1006.0))
+        e.assist_failed = False
+        self.assertTrue(copilot.assist_due(1000.5))
 
     def _serve(self):
         copilot.S = copilot.Settings({})
