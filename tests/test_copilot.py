@@ -5285,7 +5285,10 @@ class RemoteAI(unittest.TestCase):
         self.assertIn('navigator.wakeLock.request("screen")', page)
         self.assertIn('addEventListener("release"', page)
         self.assertIn('ex.name === "NotAllowedError"', page)
-        self.assertIn("if (!document.hidden) screenWake()", page)
+        self.assertIn("if (!document.hidden) screenWake(undefined, true)", page)
+        self.assertIn("sw.lock && !sw.lock.released", page)   # a lock the browser dropped without an event is asked again
+        self.assertIn("if (++sw.fails >= 3) screenWake(false)", page)   # copilot gone: stop holding the screen
+        self.assertIn("if (sw.tap && !user) return", page)   # refused: only a touch or the page coming back asks again
 
     def test_page_has_the_say_this_wide_button(self):
         with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
