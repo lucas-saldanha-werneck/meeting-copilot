@@ -186,6 +186,14 @@ class Logic(unittest.TestCase):
         copilot.apply_say(["Book the room for Friday."], 3.5)
         copilot.apply_say([{"text": "Share the slides afterwards.", "replaces": "s99"}], 4.0)
         self.assertEqual(len(e.say), 5)
+        # the replaced wording does not come back as a new card; "[s2]" names s2; one id replaces once per answer
+        copilot.apply_say(["Let us fix the launch date on the 15th!"], 4.5)
+        self.assertEqual(len(e.say), 5)
+        copilot.apply_say([{"text": "Ask legal for a quick review.", "replaces": "[s2]"},
+                           {"text": "Get legal sign-off in writing.", "replaces": "s2"}], 4.6)
+        self.assertEqual(e.say[-2]["text"], "Ask legal for a quick review.")
+        self.assertEqual(len(e.say), 6)
+        e.say[:] = e.say[:5]
         # a replacement that repeats its card, or another card, changes nothing
         before = [dict(d) for d in e.say]
         copilot.apply_say([{"text": "Name an owner for the budget!", "replaces": "s1"}], 5.0)

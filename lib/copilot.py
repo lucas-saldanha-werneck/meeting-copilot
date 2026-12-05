@@ -1132,7 +1132,7 @@ Rules:
 - Each item in say, ask and corrections ties to something in the NEW part. BEFORE is only context.
 - Short sentences (max. 20 words), first person, in the language the meeting is using.
 - Never repeat or rephrase an item from the ALREADY SHOWN list, with one exception: a say item on the list
-  starts with an id like [s3]. When a new say item is about the SAME subject as one of them (a better or
+  starts with an id like [s3] (on later turns the same ids come under "SAY THIS NOW ON THE USER'S SCREEN"). When a new say item is about the SAME subject as one of them (a better or
   updated way to say it), give it as {"text": ..., "replaces": "s3"} and it takes that item's place on the
   user's screen. A new subject has no "replaces". One card per subject.
 """
@@ -1523,6 +1523,7 @@ class State:
         self.goals: list[dict] = []       # {text, covered}
         self.say: list[dict] = []         # {text, ts, id}: id "s1", "s2"... is what a later answer names in "replaces"
         self.say_seq = 0
+        self.say_gone: list[str] = []     # texts a replacement took off the page: they do not come back as new cards
         self.ask: list[dict] = []
         self.corrections: list[dict] = []  # {quote, problem, suggestion, ts}
         self.data: list[dict] = []        # {markdown, ts}
@@ -2451,20 +2452,24 @@ def apply_say(items, ts: float) -> None:
     latest wording); otherwise it is a new card unless it nearly repeats one shown. Two changes at most.
     Call with E.lock held."""
     say_ids()
-    done = 0
+    done, used = 0, set()
     for it in items or []:
         if done >= 2:
             break
         rid = ""
         if isinstance(it, dict):
-            rid, it = str(it.get("replaces") or "").strip(), it.get("text")
+            rid, it = str(it.get("replaces") or "").strip().strip("[]").strip(), it.get("text")
         text = str(it or "").strip()
         if not text:
             continue
-        old = next((d for d in E.say if rid and d["id"] == rid), None)
+        if any(similar(text, g) for g in E.say_gone[-30:]):
+            continue
+        old = next((d for d in E.say if rid and d["id"] == rid and rid not in used), None)
         if old is not None:
             if similar(text, old["text"]) or any(similar(text, d["text"]) for d in E.say if d is not old):
                 continue
+            used.add(rid)
+            E.say_gone.append(old["text"])
             E.say.remove(old)
             E.say.append({"text": text, "ts": ts, "id": old["id"]})
             done += 1
