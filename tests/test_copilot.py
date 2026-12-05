@@ -6948,5 +6948,136 @@ class Tools(unittest.TestCase):
             subprocess.run(["bash", launcher, "stop"], env=env, capture_output=True, text=True, timeout=30)
 
 
+class FastSayThis(unittest.TestCase):
+    """0.21.0: a new line starts a round at once (ASSIST_LINE_S), the loop reads as soon as Muesli writes,
+    and the page waits on the Mac for news instead of checking every 2 s."""
+
+    TOK = "t" * 40
+
+    def setUp(self):
+        old_s, old_e = copilot.S, copilot.E
+        self.addCleanup(setattr, copilot, "S", old_s)
+        self.addCleanup(setattr, copilot, "E", old_e)
+        copilot.E = copilot.State()
+        # a fresh event: a round left running by an earlier test cannot wake these waits
+        wake = unittest.mock.patch.object(copilot, "LOOP_WAKE", threading.Event())
+        wake.start()
+        self.addCleanup(wake.stop)
+
+    def test_assist_line_s_defaults_to_assist_s(self):
+        copilot.S = copilot.Settings({"MEETING_COPILOT_ASSIST_S": "6"})
+        self.assertEqual(copilot.S.assist_line_s, 6.0)
+        e = copilot.E
+        e.last_assist, e.last_id, e.assist_seen = 1000.0, 4, 3
+        self.assertFalse(copilot.assist_due(1005.0))   # the old behaviour: a new line waits for ASSIST_S
+        self.assertTrue(copilot.assist_due(1006.0))
+
+    def test_a_new_line_is_due_at_once_with_assist_line_s_0(self):
+        copilot.S = copilot.Settings({"MEETING_COPILOT_ASSIST_S": "6", "MEETING_COPILOT_ASSIST_LINE_S": "0"})
+        e = copilot.E
+        e.last_assist, e.last_id, e.assist_seen = 1000.0, 3, 3
+        self.assertFalse(copilot.assist_due(1000.0))   # nothing new: no round
+        e.last_id = 4
+        self.assertTrue(copilot.assist_due(1000.0))    # a new line: right away
+
+    def test_a_new_frame_alone_still_waits_assist_s(self):
+        copilot.S = copilot.Settings({"MEETING_COPILOT_ASSIST_S": "6", "MEETING_COPILOT_ASSIST_LINE_S": "0"})
+        e = copilot.E
+        e.meeting = {"id": 7, "title": "t", "start": ""}
+        e.last_assist, e.last_id, e.assist_seen, e.frames_seen = 1000.0, 3, 3, 1
+        with unittest.mock.patch.object(copilot, "vision_sources", return_value={"screen"}), \
+                unittest.mock.patch.object(copilot.FRAMES, "newest_id", return_value=2):
+            self.assertFalse(copilot.assist_due(1003.0))
+            self.assertTrue(copilot.assist_due(1006.0))
+
+    def test_the_loop_wakes_when_muesli_writes(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = copilot.Path(d) / "muesli.db"
+            wal = db.with_name("muesli.db-wal")
+            db.write_bytes(b"db")
+            sig = copilot.muesli_sig(db)
+            t = time.monotonic()
+            copilot.wait_muesli(db, sig, 0.4)               # nothing written: the whole POLL_S
+            self.assertGreaterEqual(time.monotonic() - t, 0.35)
+            timer = threading.Timer(0.2, wal.write_bytes, args=(b"a new line",))
+            timer.start()
+            self.addCleanup(timer.cancel)
+            t = time.monotonic()
+            copilot.wait_muesli(db, sig, 10)                # Muesli writes: back at once
+            self.assertLess(time.monotonic() - t, 3)
+            wal.write_bytes(b"another line, written during the read")
+            t = time.monotonic()
+            copilot.wait_muesli(db, sig, 10)                # written after sig was taken: no wait at all
+            self.assertLess(time.monotonic() - t, 3)
+
+    def test_the_loop_wakes_when_a_round_ends(self):
+        q = copilot.Queue()
+        gen = copilot.CHANGES.gen
+        self.assertTrue(q.try_run(lambda queued: None))
+        self.assertTrue(copilot.LOOP_WAKE.wait(5))
+        self.assertFalse(q.busy)                          # free when the loop wakes: it can start the next
+        self.assertGreater(copilot.CHANGES.gen, gen)      # and the page hears of the answer
+        with tempfile.TemporaryDirectory() as d:
+            db = copilot.Path(d) / "muesli.db"
+            copilot.LOOP_WAKE.set()
+            t = time.monotonic()
+            copilot.wait_muesli(db, copilot.muesli_sig(db), 10)
+            self.assertLess(time.monotonic() - t, 3)
+
+    def test_a_failed_round_waits_assist_s_before_the_next(self):
+        copilot.S = copilot.Settings({"MEETING_COPILOT_ASSIST_S": "6", "MEETING_COPILOT_ASSIST_LINE_S": "0"})
+        e = copilot.E
+        e.last_assist, e.last_id, e.assist_seen = 1000.0, 4, 3
+        e.assist_failed = True                         # claude failed fast: the line is still unanswered
+        self.assertFalse(copilot.assist_due(1000.5))   # not retried in a tight loop
+        self.assertTrue(copilot.assist_due(1006.0))
+        e.assist_failed = False
+        self.assertTrue(copilot.assist_due(1000.5))
+
+    def _serve(self):
+        copilot.S = copilot.Settings({})
+        copilot.S.token = self.TOK
+        srv = copilot._Server(("127.0.0.1", 0), copilot.Page)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def _get(self, port, path):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            c.request("GET", path, headers={"Host": "127.0.0.1:4390",
+                                            "Cookie": f"meeting_copilot_token={self.TOK}"})
+            r = c.getresponse()
+            return r.status, json.loads(r.read() or b"null")
+        finally:
+            c.close()
+
+    def test_the_page_gets_news_as_soon_as_it_arrives(self):
+        port = self._serve()
+        with unittest.mock.patch.object(copilot, "STATE_WAIT_S", 0.6):
+            code, st = self._get(port, "/state")          # no wait: at once, with the counter
+            self.assertEqual(code, 200)
+            gen = st["gen"]
+            t = time.monotonic()
+            code, st = self._get(port, f"/state?wait={gen}")   # nothing new: held STATE_WAIT_S
+            self.assertGreaterEqual(time.monotonic() - t, 0.5)
+            self.assertEqual((code, st["gen"]), (200, gen))
+            timer = threading.Timer(0.3, copilot.CHANGES.bump)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            with unittest.mock.patch.object(copilot, "STATE_WAIT_S", 30):
+                t = time.monotonic()
+                code, st = self._get(port, f"/state?wait={gen}")   # a suggestion arrives: answered then
+                self.assertLess(time.monotonic() - t, 8)
+                self.assertEqual((code, st["gen"]), (200, gen + 1))
+                t = time.monotonic()
+                code, st = self._get(port, f"/state?wait={gen}")   # already newer than the page: at once
+                self.assertLess(time.monotonic() - t, 8)
+                self.assertEqual(st["gen"], gen + 1)
+            code, st = self._get(port, "/state?wait=nonsense")
+            self.assertEqual(code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()

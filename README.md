@@ -202,7 +202,8 @@ Every key:
 | `MEETING_COPILOT_DNS_SD` | `dns-sd` on macOS | The `dns-sd` command; elsewhere no name is published |
 | `MEETING_COPILOT_CONFIRM_AI` | `0` | `1`: no AI call in a meeting until you click "Turn on AI" on the page; each meeting asks again. Useful when the copilot starts at login and should not spend AI on every recording. The click, the objective and the goals are kept in `context.json` in your data folder (only your user can read it), so a restart during a meeting gives them back; a file older than 6 hours is ignored |
 | `MEETING_COPILOT_NEXT_MEETING_ARM_MIN` | `0` | With `CONFIRM_AI=1`: minutes a "Turn on AI for the next meeting" click waits for a meeting to start. `0`: no limit, it waits until the next meeting (turn it off with the same button). Once the meeting starts, the click counts for the whole meeting |
-| `MEETING_COPILOT_ASSIST_S`, `_DATA_S`, `_POLL_S` | `25`, `45`, `5` | Intervals in seconds |
+| `MEETING_COPILOT_ASSIST_S`, `_DATA_S`, `_POLL_S` | `25`, `45`, `5` | Intervals in seconds. `POLL_S` is the longest wait between two reads of Muesli: the copilot looks at Muesli's database files every 0.1 s and reads at once when Muesli writes |
+| `MEETING_COPILOT_ASSIST_LINE_S` | `ASSIST_S` | Seconds since the last suggestions round started before a new transcript line starts the next one (`0`: as soon as the line arrives, or right after the round running). `ASSIST_S` still spaces the rounds a new screen or camera frame starts alone |
 | `MEETING_COPILOT_PERSISTENT_AI` | `1` | `1`: one kept-open `claude` process per meeting for the suggestions (see "The kept-open AI process"). `0`: a new `claude -p` per round |
 | `MEETING_COPILOT_SILENT_ROUNDS` | `5` | "AI silent" notice on the page: after this many suggestions rounds in a row where people spoke and no suggestion came (empty lists, an answer that was not JSON, or a failed round; apart from the slow-AI signs), the page says so and shows "Switch AI model". `0`: never |
 | `MEETING_COPILOT_MODELS` | `sonnet,opus,haiku` | The models "Switch AI model" goes through, in order, back to the first after the last. Each switch starts a fresh suggestions process with the next model, without the earlier conversation (seeded with the goals and the recent transcript, as after any replacement). `MEETING_COPILOT_MODEL` is where it starts. Until a restart; the fact search keeps its model, and Look too unless `MEETING_COPILOT_LOOK_FAST_MODEL` is empty (then it follows `MODEL`) |
@@ -555,12 +556,23 @@ API call; it leaves out files over 25 MB and archives and audio, and skips a run
 
 Every suggestions round is timed: when its input reached the copilot (the earliest transcript line or
 frame it answers), when the `claude` call started and ended, and how many images went with it. The page
-header shows `last answer 7.2 s · median 6.8 s, with image 9.1 s` (input to answer ready; the page checks
-for news every 2 s, so add up to 2 s to see it). Each meeting keeps a log, one JSON object per round, in
+header shows `last answer 7.2 s · median 6.8 s, with image 9.1 s` (input to answer ready; since 0.21.0 the
+page waits on the Mac for news and shows an answer as soon as it is ready, before that it checked every 2 s).
+Each meeting keeps a log, one JSON object per round, in
 `<data folder>/latency/<date>-meeting-<id>.jsonl` (also `from_speech_s`: from the end of the sentence, by
 Muesli's clock label of the line, the time in Muesli's own transcript, plus the line's length; before 0.20.0
 it used the meeting's start time plus Muesli's seconds, which fall behind the clock, so it said ~100 s where
-the real figure was ~10 s), and `meeting-copilot status` sums up the latest one.
+the real figure was ~10 s; the label itself can be ~2 s early, so it reads a little high), and
+`meeting-copilot status` sums up the latest one.
+
+Where the seconds go, from the end of a sentence to "Say this" on the page (measured 2026-12-05 on a
+MacBook Air with Muesli 0.8.6 and test sentences played through the speakers): Muesli cuts the live audio
+in pieces of 3-5 s and writes a piece's line about 1 s after it closes, so a line lands 1-5 s after the
+sentence ends (median about 3 s); the copilot reads it within 0.1 s (up to `POLL_S` before 0.21.0); the
+round starts at once with `ASSIST_LINE_S=0` (after a failed round it waits `ASSIST_S`; before 0.21.0 it waited for `ASSIST_S`: median 3.4 s with `ASSIST_S=6`);
+the AI answers in about 2 s; the page shows it at once (up to 2 s before 0.21.0). Muesli's own wait
+(the 3-5 s pieces) is fixed in Muesli; its live partial text only goes to its own window, not to the
+database.
 
 `meeting-copilot bench [N] --yes` runs N rounds with the transcript only and N with a sample slide
 (`tools/sample-slide.jpg`) on the fake meeting, with the real `claude`, and prints the median and p90 of
