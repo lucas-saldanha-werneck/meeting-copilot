@@ -6679,8 +6679,8 @@ class Live(unittest.TestCase):
             f.write(png_bytes(64, 48, (10, 120, 200)))
         with open(wins, "w") as f:
             json.dump(MEETING_WINDOWS, f)
-        return {"MEETING_COPILOT_SCREEN": "1", "MEETING_COPILOT_SCREENCAPTURE": sc,
-                "MEETING_COPILOT_WINDOW_LIST": wl, "MEETING_COPILOT_SIPS": "off", "MEETING_COPILOT_SCREEN_S": "5",
+        return {"MEETING_COPILOT_SCREEN": "1", "MEETING_COPILOT_MIC": "0",   # no window listing but the screen's
+                "MEETING_COPILOT_SCREENCAPTURE": sc, "MEETING_COPILOT_WINDOW_LIST": wl, "MEETING_COPILOT_SIPS": "off", "MEETING_COPILOT_SCREEN_S": "5",
                 "FAKE_SC_LOG": self.sc_log, "FAKE_SC_IMAGE": img, "FAKE_SC_WINDOWS": wins}
 
     @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
