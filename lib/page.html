@@ -161,10 +161,15 @@ async function refresh(wait) {
   const langAt = langSeq;   // a reply to a request sent before the last language pick has the old language
   try {
     const r = await fetch(wait && last.gen !== undefined ? "/state?wait=" + last.gen : "/state");
-    if (r.status === 401) { location.reload(); return false; }   // logged out: the login page asks for a code
+    if (r.status === 401) { screenWake(false); location.reload(); return false; }   // logged out: the login page asks for a code
     e = await r.json();
   }
-  catch { document.getElementById("status").textContent = "copilot stopped"; return false; }
+  catch {
+    document.getElementById("status").textContent = "copilot stopped";
+    if (++sw.fails >= 3) screenWake(false);   // the copilot is gone: stop holding the screen (a short network drop is not 3 in a row)
+    return false;
+  }
+  sw.fails = 0;
   const st = document.getElementById("status");
   st.textContent = e.status; st.className = "pill" + (e.live ? " live" : "");
   document.getElementById("title").textContent = e.meeting ? e.meeting.title : "";
@@ -173,6 +178,7 @@ async function refresh(wait) {
   if (e.version && pageVersion && e.version !== pageVersion && !cam.stream) { location.reload(); return; }
   pageVersion = pageVersion || e.version;
   last = e;
+  screenWake(!!e.live);
   const ai = document.getElementById("ai");
   ai.style.display = e.confirm_ai ? "inline-block" : "none";
   ai.className = e.ai_on || e.ai_next ? "" : "ask";
@@ -466,6 +472,38 @@ camEl("camfile").onchange = async ev => {
     c.toBlob(b => { if (b) camSend(b, true); }, "image/jpeg", 0.7);
   } catch { cam.msg = "could not read that photo"; camPaint(); }
 };
+// keep the screen on while a meeting is live and the page is visible. Its own lock, apart from cam.wake
+// (the camera's), so releasing one never drops the other. The browser drops the lock when the page is hidden:
+// ask again when it is visible again. A refusal (Safari wants a touch) arms sw.tap: until then only a touch
+// or the page coming back asks again (not every poll). `user` marks those two calls.
+const sw = { lock: null, want: false, busy: false, tap: false, at: 0, fails: 0 };
+async function screenWake(want, user) {
+  if (want !== undefined) sw.want = want;
+  if (!navigator.wakeLock) return;
+  if (!sw.want) { const l = sw.lock; sw.lock = null; if (l) try { await l.release(); } catch {} return; }
+  if ((sw.lock && !sw.lock.released) || sw.busy || document.hidden) return;
+  if (sw.tap && !user) return;
+  sw.busy = true; sw.at = Date.now();
+  try {
+    const l = await navigator.wakeLock.request("screen");
+    sw.tap = false;
+    if (sw.want) {
+      sw.lock = l;
+      l.addEventListener("release", () => {
+        if (sw.lock !== l) return;
+        sw.lock = null;
+        if (!document.hidden && Date.now() - sw.at >= 1000) screenWake();   // dropped at once: wait for the next poll
+      });
+    }
+    else l.release().catch(() => {});
+  } catch (ex) {
+    console.log("screen wake lock refused: " + (ex && ex.name || "error"));
+    if (ex && ex.name === "NotAllowedError") sw.tap = true;
+  }
+  sw.busy = false;
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) screenWake(undefined, true); });
+document.addEventListener("pointerdown", () => { if (sw.tap) screenWake(undefined, true); });
 // leaving the page (or the phone locking) turns the camera off, on the Mac too (keepalive: the request
 // still goes out while the page is being frozen or closed)
 const camHide = () => { if (cam.stream) { const p = camOffPath(); camStopLocal(); post(p, { on: false }, true).catch(() => {}); } };
