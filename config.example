@@ -321,10 +321,10 @@
 # A question typed or spoken with Look off: the fast model answers at once and, at the same time,
 # the check model answers the same question WITHOUT seeing the fast answer; a judge compares the two:
 # a check mark, or the check model's answer on top ("corrected") with the fast one struck through.
-# ASK_CHECK=0: the fast model alone.
+# ASK_CHECK=0: the fast model alone. Haiku + Sonnet measured 98.5% right against 95.0% for Haiku alone (README).
 #MEETING_COPILOT_ASK_CHECK=1
 #MEETING_COPILOT_ASK_FAST_MODEL=haiku
-#MEETING_COPILOT_ASK_CHECK_MODEL=opus
+#MEETING_COPILOT_ASK_CHECK_MODEL=sonnet
 # A check that takes longer than this many seconds is dropped; the fast answer stays.
 #MEETING_COPILOT_ASK_CHECK_TIMEOUT_S=20
 # The judge that compares the two answers (a warm `claude` of its own, about 180 MB; 0 = no spare).

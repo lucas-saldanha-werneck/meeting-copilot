@@ -2008,7 +2008,7 @@ class LanHttps(unittest.TestCase):
                 if isinstance(judge, Exception):
                     raise judge
                 return {"structured_output": {"verdict": judge}, "total_cost_usd": 0.001}
-            if model == "opus":
+            if model == "sonnet":
                 if isinstance(opus, Exception):
                     raise opus
                 return {"structured_output": {"items": [{"kind": "answer", "text": opus}]}, "total_cost_usd": 0.03}
@@ -2029,8 +2029,8 @@ class LanHttps(unittest.TestCase):
 
     def test_ask_check_is_blind_and_agreement_puts_a_check_mark(self):
         calls, item, rows = self.ask_cascade_run("It is forty-two.", judge="agree")
-        self.assertEqual(sorted(c[0] for c in calls), ["haiku", "haiku", "opus"])   # fast, check model, judge
-        opus_msg = next(c[1] for c in calls if c[0] == "opus")
+        self.assertEqual(sorted(c[0] for c in calls), ["haiku", "haiku", "sonnet"])   # fast, check model, judge
+        opus_msg = next(c[1] for c in calls if c[0] == "sonnet")
         fast_msg = next(c[1] for c in calls if c[0] == "haiku" and c[2] is copilot.SCHEMA_LOOK)
         self.assertEqual(opus_msg, fast_msg)                     # the same message: the check model is blind
         self.assertNotIn("Forty-two", opus_msg)
@@ -2042,7 +2042,7 @@ class LanHttps(unittest.TestCase):
         self.assertEqual((item["text"], item["check"]), ("Forty-two.", "ok"))
         r = rows[-1]
         self.assertEqual((r["verdict"], r["fast_model"], r["check_model"], r["judge_model"], r["judge_how"]),
-                         ("agree", "haiku", "opus", "haiku", "model"))
+                         ("agree", "haiku", "sonnet", "haiku", "model"))
         self.assertGreater(r["opus_cost"], r["fast_cost"])
         self.assertGreater(r["judge_cost"], 0)
         self.assertIsNotNone(r["opus_s"])
@@ -2058,7 +2058,7 @@ class LanHttps(unittest.TestCase):
         for opus, how in (("forty-two", "same"), ("It is 1.200,00 reais.", "numbers")):
             calls, item, rows = self.ask_cascade_run(opus, haiku_text="Forty-two." if how == "same" else "R$ 1200",
                                                      judge=RuntimeError("must not be called"))
-            self.assertEqual(sorted(c[0] for c in calls), ["haiku", "opus"])
+            self.assertEqual(sorted(c[0] for c in calls), ["haiku", "sonnet"])
             self.assertEqual((item["check"], rows[-1]["verdict"], rows[-1]["judge_how"]), ("ok", "agree", how))
             self.assertEqual(rows[-1]["judge_cost"], 0.0)
 
@@ -2085,7 +2085,7 @@ class LanHttps(unittest.TestCase):
 
     def test_ask_check_settings(self):
         d = copilot.Settings({})
-        self.assertEqual((d.ask_check, d.ask_fast_model, d.ask_check_model, d.ask_check_timeout_s), (True, "haiku", "opus", 20.0))
+        self.assertEqual((d.ask_check, d.ask_fast_model, d.ask_check_model, d.ask_check_timeout_s), (True, "haiku", "sonnet", 20.0))
         self.assertEqual((d.ask_judge_model, d.ask_judge_timeout_s, d.ask_judge_warm), ("haiku", 10.0, True))
         o = copilot.Settings({"MEETING_COPILOT_ASK_CHECK": "0", "MEETING_COPILOT_ASK_FAST_MODEL": "sonnet",
                               "MEETING_COPILOT_ASK_CHECK_MODEL": "fable", "MEETING_COPILOT_ASK_JUDGE_MODEL": "sonnet",
