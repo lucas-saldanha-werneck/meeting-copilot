@@ -6871,6 +6871,43 @@ class Live(unittest.TestCase):
         # it used its own temporary folder: nothing in the real data folder
         self.assertFalse(os.path.exists(os.path.join(self.t, "data", "meeting-copilot", "latency")))
 
+    @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
+    def test_eval_is_opt_in_and_scores_the_cases_with_a_judge(self):
+        cases = os.path.join(ROOT, "tests", "fixtures", "eval-example.jsonl")
+        app = os.path.join(ROOT, "lib", "copilot.py")
+        p = subprocess.run([PY, app, "--eval", cases], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("--yes", p.stdout)
+        self.assertEqual(self.claude_calls(), [])
+        out = os.path.join(self.t, "eval-out.jsonl")
+        p = subprocess.run([PY, app, "--eval", cases, "--yes", "--eval-out", out], env=self.env,
+                           capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # the fake answers every question with a fact: right for the 2 cases with an answer, wrong for not_in_notes
+        self.assertIn("accuracy: 2/3 = 66.7 %", p.stdout)
+        self.assertRegex(p.stdout, r"time: median [\d.]+ s, p90 [\d.]+ s")
+        self.assertRegex(p.stdout, r"cost reported: \$0\.03\d* \(answers \$0\.0000, judge \$0\.03")
+        self.assertIn("WRONG fact-2 (doubtful)", p.stdout)
+        self.assertIn("without the doubtful cases: 2/2", p.stdout)
+        with open(out, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual([r["correct"] for r in rows], [True, False, True])
+        # fact cases ask for the fact with the question as the new line; the typed question carries its context
+        texts = [c.get("stdin") or "" for c in self.claude_calls()]
+        self.assertTrue(any("When does the current contract end?" in t and "## NEW" in t for t in texts))
+        self.assertTrue(any("## QUESTION\nWhat port does the error mention?" in t and "port 8443" in t for t in texts))
+        self.assertEqual(sum("## REFERENCE" in t for t in texts), 3)
+        self.assertFalse(os.path.exists(os.path.join(self.t, "data", "meeting-copilot", "latency")))
+
+    def test_eval_rejects_a_bad_cases_file(self):
+        bad = os.path.join(self.t, "bad.jsonl")
+        with open(bad, "w") as f:
+            f.write('{"question": "no answer given"}\n')
+        p = subprocess.run([PY, os.path.join(ROOT, "lib", "copilot.py"), "--eval", bad, "--yes"], env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("needs a question and an expected answer", p.stderr)
+
     def test_missing_db_exits_with_message(self):
         env = dict(self.env, MEETING_COPILOT_DB=os.path.join(self.t, "missing.db"))
         p = subprocess.run([PY, os.path.join(ROOT, "lib", "copilot.py")], env=env, capture_output=True,

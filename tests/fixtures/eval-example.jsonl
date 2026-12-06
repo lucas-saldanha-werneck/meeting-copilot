@@ -1,0 +1,3 @@
+{"id": "fact-1", "question": "When does the current contract end?", "expected": "2027-03-31", "context": "Others: We are renewing the maintenance contract.\nMe: Let me check the date."}
+{"id": "fact-2", "question": "What is the price of the wall charger?", "expected": "not_in_notes", "doubtful": true}
+{"id": "ask-1", "mode": "ask", "question": "What port does the error mention?", "expected": "8443", "context": [{"who": "Others", "text": "The log says port 8443 is already in use."}]}
