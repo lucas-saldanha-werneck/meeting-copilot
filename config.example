@@ -286,6 +286,19 @@
 # like one typed in the Ask box, at the top of its list, with a search of SEARCH_DIRS
 # (see README, "Spoken questions"). Not set: pergunta. Empty or off: no spoken questions.
 #MEETING_COPILOT_QUESTION_WORD=pergunta
+# Own transcription: when Muesli stops writing during a meeting, the copilot page on this
+# Mac records the microphone and a transcription server turns it into lines (see README,
+# "Own transcription"). auto: only if Muesli stops; always; off. The page's ⚙ overrides it.
+#MEETING_COPILOT_OWN_TRANSCRIPTION=auto
+# The command that starts the transcription server (tools/asr). Empty: none.
+#MEETING_COPILOT_ASR=ssh myserver docker exec -i copilot-asr python3 /app/asr_server.py
+# Seconds with no new Muesli line in a live meeting before Muesli counts as stopped.
+#MEETING_COPILOT_ASR_STALL_S=25
+# The reserve when the server fails: Deepgram, with a key (MEETING_COPILOT_DEEPGRAM_KEY in
+# the environment, or this file: first line, chmod 600). No key: no reserve.
+#MEETING_COPILOT_DEEPGRAM_KEY_FILE=
+# multi (mixed languages) or a code like pt-BR. Default: multi.
+#MEETING_COPILOT_DEEPGRAM_LANGUAGE=multi
 # Most often a changed picture is looked at by the AI in Look mode, seconds (at least 3).
 #MEETING_COPILOT_LOOK_S=3
 # Seconds between two looks at the camera picture in Look mode (at least 2); as for
