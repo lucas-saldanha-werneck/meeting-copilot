@@ -3810,7 +3810,7 @@ class Vision(unittest.TestCase):
         copilot.GATE_URL = f"http://127.0.0.1:{srv.server_address[1]}/v1/systemone"
         return hits
 
-    def two_pass_ai(self, fast_items=None, deep_items=None, deep_gate=None):
+    def two_pass_ai(self, fast_items=None, deep_items=None, deep_gate=None, fast_questions=None):
         """Replaces run_claude: the fast model (haiku) and the deep model (opus) answer differently; returns the
         list of (model, message, schema is deep, kwargs)."""
         calls, real = [], copilot.run_claude
@@ -3824,7 +3824,10 @@ class Vision(unittest.TestCase):
                 if kw.get("holder", {}).get("stale"):
                     raise RuntimeError("cancelled")
                 return {"structured_output": {"items": deep_items if deep_items is not None else []}}
-            return {"structured_output": {"items": fast_items or [{"kind": "answer", "text": "The answer is 4."}]}}
+            out = {"items": fast_items or [{"kind": "answer", "text": "The answer is 4."}]}
+            if fast_questions:
+                out["question"] = fast_questions[0]
+            return {"structured_output": out}
         copilot.run_claude = fake
         return calls
 
@@ -3981,10 +3984,66 @@ class Vision(unittest.TestCase):
             self.wait_deep()
             time.sleep(0.2)
         self.assertTrue(first["stale"])
-        self.assertIn("deep pass cancelled (the screen changed)", out.getvalue())
+        self.assertIn("deep pass cancelled (the question changed)", out.getvalue())
         texts = [i["text"] for i in copilot.E.public()["look"]["items"] if i.get("deep")]
         self.assertEqual(texts, ["Old screen insight."])                      # only the newest pass's answer
         self.assertEqual(sum(1 for c in calls if c[0] == "opus"), 2)
+
+    def test_look_deep_keeps_going_while_the_question_is_the_same(self):
+        self.jev_server(0.95)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls_q = ["What is 2+2?"]
+        calls = self.two_pass_ai(deep_items=[{"kind": "insight", "text": "Deep detail."}], deep_gate=release,
+                                 fast_questions=calls_q)
+        os.environ[copilot.TYPESAFE_KEY_ENV] = "sk-test-secret-123"
+        self.addCleanup(os.environ.pop, copilot.TYPESAFE_KEY_ENV, None)
+        self.settings(PERSISTENT_AI="off", SCREEN="0", CAMERA="1", LOOK_S="10", LOOK_DEEP_MODEL="opus")
+        copilot.look_start()
+        self.addCleanup(copilot.look_stop, "test")
+        copilot.FRAMES.add(copilot.LOOK_MID, "camera", png_bytes(64, 48, (250, 250, 250)), copilot.now())
+        copilot.look_round()
+        first = copilot.E.look_deep
+        self.assertIsNotNone(first)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for shade, wording in ((120, "what is 2 + 2"), (60, "What is 2 + 2?")):   # other photos, same question
+                calls_q[0] = wording
+                copilot.FRAMES.add(copilot.LOOK_MID, "camera", png_bytes(64, 48, (shade, shade, 9)), copilot.now())
+                copilot.look_round()
+                self.assertIs(copilot.E.look_deep, first)
+                self.assertFalse(first["stale"])
+            self.assertEqual(sum(1 for c in calls if c[0] == "opus"), 1)
+            copilot.FRAMES.add(copilot.LOOK_MID, "camera", png_bytes(64, 48, (5, 200, 5)), copilot.now())
+            calls_q[0] = "Which port does HTTPS use?"
+            copilot.look_round()                          # another question: cancelled, a new deep pass starts
+        self.assertTrue(first["stale"])
+        self.assertIn("deep pass cancelled (the question changed)", out.getvalue())
+        self.assertEqual(out.getvalue().count("deep=keep"), 2)
+        self.assertIsNot(copilot.E.look_deep, first)
+        release.set()
+        self.wait_deep()
+        self.assertEqual(sum(1 for c in calls if c[0] == "opus"), 2)
+
+    def test_look_deep_without_a_question_on_screen_is_cancelled_by_a_new_picture(self):
+        self.jev_server(0.95)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        qs = ["What is 2+2?"]
+        self.two_pass_ai(deep_gate=release, fast_questions=qs)
+        os.environ[copilot.TYPESAFE_KEY_ENV] = "sk-test-secret-123"
+        self.addCleanup(os.environ.pop, copilot.TYPESAFE_KEY_ENV, None)
+        self.settings(PERSISTENT_AI="off", SCREEN="0", CAMERA="1", LOOK_S="10", LOOK_DEEP_MODEL="opus")
+        copilot.look_start()
+        self.addCleanup(copilot.look_stop, "test")
+        copilot.FRAMES.add(copilot.LOOK_MID, "camera", png_bytes(64, 48, (250, 250, 250)), copilot.now())
+        copilot.look_round()
+        first = copilot.E.look_deep
+        qs[0] = ""
+        copilot.FRAMES.add(copilot.LOOK_MID, "camera", png_bytes(64, 48, (5, 5, 5)), copilot.now())
+        with contextlib.redirect_stdout(io.StringIO()):
+            copilot.look_round()
+        self.assertTrue(first["stale"])
 
     def test_look_stop_cancels_the_deep_pass(self):
         self.jev_server(0.95)

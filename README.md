@@ -486,13 +486,16 @@ needed. On by default when `MEETING_COPILOT_CAMERA=1` (`MEETING_COPILOT_LOOK=1` 
   (`MEETING_COPILOT_LOOK_GATE=jev`, on by default when a TypeSafe key is set, else off) is one call to
   [TypeSafe's Jev](https://typesafe.ai) (a typed yes/no model, about US$0.0001 and 1-3 s, sent in parallel with the fast
   model, 4 s limit; any failure counts as "no" and is logged at most once a minute). The deep pass runs at a
-  probability of `MEETING_COPILOT_LOOK_GATE_MIN` (0.8) or more. At most one deep pass runs; a changed screen
-  (or Look stopping) cancels it and its answer is dropped. On the page its items come after the fast ones with a
+  probability of `MEETING_COPILOT_LOOK_GATE_MIN` (0.8) or more. At most one deep pass runs; a new
+  photo does not cancel it (a phone in a hand gives a new photo every few seconds; until 0.25.0 that cancelled
+  about 80% of the deep passes). The fast pass returns a short `question` (the question the newest photo asks);
+  the deep pass is cancelled, and its answer dropped, only when that question is no longer the same as the one
+  the deep pass started for, or Look stops. No extra AI call. On the page its items come after the fast ones with a
   "deep check" label; one that corrects a fast item marks that item struck through "(corrected below)". Without
   a key and with no settings Look is the fast model plus an Opus pass on typed questions only; to keep the old
   single-model behaviour set `MEETING_COPILOT_LOOK_FAST_MODEL=sonnet` (or your `MODEL`) and
   `MEETING_COPILOT_LOOK_DEEP_MODEL=off`. The log's `look: stages` line ends with `gate=<probability or ->/<seconds>`
-  and `deep=<run or ->` (`run`: started; its time comes in a `look: deep done deep=<seconds>` line).
+  and `deep=<run, keep or ->` (`run`: started; `keep`: one for the same question is still running; its time comes in a `look: deep done deep=<seconds>` line).
 - **The Jev key** goes to the copilot only through its environment (`MEETING_COPILOT_TYPESAFE_KEY`, set by whatever
   starts `meeting-copilot`, for example a secrets manager's run wrapper or the LaunchAgent's environment) or through
   a file (`MEETING_COPILOT_TYPESAFE_KEY_FILE`, first line, `chmod 600`). It is read when a gate call is made and sent

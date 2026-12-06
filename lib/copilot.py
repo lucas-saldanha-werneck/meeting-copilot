@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.25.0"
+__version__ = "0.26.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1285,6 +1285,11 @@ Return items, each one of:
   a missing step, a risk, a better option).
 - step: a concrete next action the user can take (what to click, type, run or check).
 
+Also return "question": the question or task the NEWEST picture asks of the user (a quiz, an interview
+question, an error to fix), as a short plain sentence (max. 20 words) that does not depend on the layout, the
+phone angle or the exact wording on screen, so the same question always gives the same sentence. Empty when
+the picture shows no question. When the user typed a QUESTION, leave it empty.
+
 Rules:
 - 0 to 3 items. With no question and nothing new or useful in the picture, return no items: silence is fine.
   When the NEWEST picture shows the same screen your ALREADY SHOWN items cover, return no items (never say
@@ -1310,6 +1315,7 @@ SCHEMA_LOOK = {
                 "required": ["kind", "text"],
             },
         },
+        "question": {"type": "string"},
     },
     "required": ["items"],
 }
@@ -4408,8 +4414,8 @@ def look_round(queued: float | None = None) -> None:
                     + ("" if frames else "\n\n(No picture yet: answer the question from the text alone, or say "
                                           "that a picture is needed.)"))
         msg = build_msg(shown)
-        if any(f["id"] > seen for f in frames):
-            look_deep_cancel("the screen changed")        # a deep pass for the old screen is no use now
+        # A deep pass in flight is NOT cancelled for a new picture: a phone in a hand gives a new picture every
+        # few seconds. It is cancelled only when the question changed (decided below, from the fast pass).
         # the gate asks Jev about the newest picture while the fast model works; a typed question needs no gate
         gate_res: list = [(None, 0.0)]
         gth = None
@@ -4430,6 +4436,10 @@ def look_round(queued: float | None = None) -> None:
             repeat = any(similar(text, j) for j in shown) and not (question and kind == "answer")
             if text and not repeat and not any(similar(text, x["text"]) for x in items):
                 items.append({"kind": kind, "text": text})
+        qkey = question_key(question or r.get("question"))
+        keep = look_deep_keep(qkey)
+        if not keep:
+            look_deep_cancel("the question changed")   # a deep pass for another question is no use now
         ts = now()
         with E.lock:
             if not (E.look_on and E.look_gen == gen):
@@ -4449,14 +4459,14 @@ def look_round(queued: float | None = None) -> None:
         if gth:
             gth.join(GATE_TIMEOUT_S + 1)
         gate = gate_res[0]
-        go = bool(S.look_deep_model) and (bool(question) or (gate[0] is not None and gate[0] >= S.look_gate_min))
-        stages = look_stages(frames, timing, t_round, gate, "run" if go else "-")
+        go = not keep and bool(S.look_deep_model) and (bool(question) or (gate[0] is not None and gate[0] >= S.look_gate_min))
+        stages = look_stages(frames, timing, t_round, gate, "run" if go else "keep" if keep else "-")
         print(f"{clock(ts)} look: round with {len(frames)} picture(s){' and a question' if question else ''}"
               f", {len(items)} item(s), {_mono() - t0:.1f} s", flush=True)
         print(f"{clock(ts)} look: stages {stages}", flush=True)
         if go:
             already = shown + [i["text"] for i in items[:3]]
-            look_deep_start(gen, build_msg(already), frames, already, question)
+            look_deep_start(gen, build_msg(already), frames, already, question, qkey)
     except Exception as ex:
         with E.lock:
             if E.look_gen == gen:
@@ -4472,6 +4482,19 @@ def look_round(queued: float | None = None) -> None:
               flush=True)
 
 
+def question_key(q) -> str:
+    """The question of a Look round in a comparable form: lower case, words only."""
+    return " ".join(re.findall(r"\w+", str(q or "").lower()))
+
+
+def look_deep_keep(qkey: str) -> bool:
+    """True when the deep pass in flight is for the same question as this round's: then it goes on, whatever
+    else changed in the picture. No question on either side: not the same (the old rule, cancel)."""
+    with E.lock:
+        d = E.look_deep
+    return bool(d and qkey and d.get("q") and similar(qkey, d["q"]))
+
+
 def look_deep_cancel(why: str = "") -> None:
     """Stops the deep pass in flight, if any; its answer is dropped. Call without E.lock."""
     with E.lock:
@@ -4485,11 +4508,11 @@ def look_deep_cancel(why: str = "") -> None:
     print(f"{clock(now())} look: deep pass cancelled{f' ({why})' if why else ''}", flush=True)
 
 
-def look_deep_start(gen: int, msg: str, frames: list[dict], shown: list[str], question: str) -> None:
+def look_deep_start(gen: int, msg: str, frames: list[dict], shown: list[str], question: str, qkey: str = "") -> None:
     """The deep pass in the background (its own thread: the next fast round is not held up). At most one is in
     flight: a new one cancels the old. Called by look_round, which runs one at a time."""
     look_deep_cancel("a newer deep pass")
-    d: dict = {"gen": gen, "stale": False, "proc": None}
+    d: dict = {"gen": gen, "stale": False, "proc": None, "q": qkey}
     with E.lock:
         E.look_deep = d
     threading.Thread(target=look_deep_run, args=(d, msg, frames, shown, question), daemon=True).start()
