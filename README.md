@@ -92,6 +92,7 @@ meeting-copilot cert trust  this Mac trusts the https certificate (macOS asks fo
 meeting-copilot log
 meeting-copilot stop        stop it (the session is saved)
 meeting-copilot bench [N] --yes   time N real suggestion rounds, with and without an image (see "Response time")
+meeting-copilot eval FILE.jsonl --yes   score the answers on your own questions: accuracy, time, cost (see "Accuracy")
 ```
 
 ### Language
@@ -594,6 +595,25 @@ database.
 each. It starts no server and uses a temporary folder, so a running copilot is never touched. Without
 `--yes` it only says what it would do. Each round costs what a suggestions round costs in a meeting (the
 output shows the cost `claude` reports).
+
+## Accuracy
+
+`meeting-copilot eval cases.jsonl --yes` answers each case with the copilot's own code and has a separate, cheap
+model (`MEETING_COPILOT_EVAL_JUDGE_MODEL`, default `haiku`) judge the answer against the right one. It prints the
+accuracy, the median and p90 answer time, the cost `claude` reports, and the wrong answers. Like `bench`, it uses a
+temporary folder, starts no server, and without `--yes` only says what it would do. `--max-cost USD` stops when the
+cost passes that value; `--out file.jsonl` keeps one result per case.
+
+One JSON object per line (see `tests/fixtures/eval-example.jsonl`):
+
+| Field | Meaning |
+|---|---|
+| `question` | what was asked (required) |
+| `expected` | the right answer, or `not_in_notes` when your notes do not have it: silence or "I don't know" is then right (required) |
+| `context` | optional lines said before it: a text with one line per utterance, or a list of strings or `{"who", "text"}` |
+| `mode` | `fact` (default: the fact search of a meeting) or `ask` (a question typed on the page) |
+| `asker` | `Others` (default) or `Me` |
+| `doubtful` | `true` when you are not sure of `expected`; reported with and without these cases |
 
 ## Optional requirements
 

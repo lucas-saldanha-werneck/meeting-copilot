@@ -7,6 +7,7 @@
 #   meeting-copilot devices [forget]                      list the paired browsers, or log them all out
 #   meeting-copilot log                                   show the end of the log
 #   meeting-copilot bench [N] [--yes]                     time N real suggestion rounds, with and without an image
+#   meeting-copilot eval FILE.jsonl [--yes]               score the copilot's answers: accuracy, time, cost (see README)
 #   meeting-copilot cert [--renew]                        the https certificate for the phone camera (see README)
 #   meeting-copilot cert trust                            this Mac trusts that certificate (asks for your password)
 #   A browser that is not logged in asks for a 6-digit code shown on the Mac (`code`, or its "Request a code").
@@ -48,8 +49,9 @@ while [ $# -gt 0 ]; do
     --port) port="$2"; args+=("--port" "$2"); shift ;;
     --db) args+=("--db" "$2"); shift ;;
     bench) cmd=bench; shift; args=("$@"); break ;;
+    eval) cmd=eval; shift; args=("$@"); break ;;
     cert) cmd=cert; shift; args=("$@"); break ;;
-    -h|--help) sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "meeting-copilot: unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -185,6 +187,21 @@ case "$cmd" in
       esac
     done
     "$PY" "$APP" --bench "$n" ${yes[@]+"${yes[@]}"} ;;
+  eval)
+    # eval FILE: answers every case with the copilot's own code and judges it; without --yes it only says what it would do
+    f=""; yes=(); extra=()
+    while [ ${#args[@]} -gt 0 ]; do
+      a="${args[0]}"; args=("${args[@]:1}")
+      case "$a" in
+        --yes) yes=(--yes) ;;
+        --max-cost) extra+=(--eval-max-cost "${args[0]:-}"); args=("${args[@]:1}") ;;
+        --out) extra+=(--eval-out "${args[0]:-}"); args=("${args[@]:1}") ;;
+        -*) echo "meeting-copilot eval: unknown argument: $a" >&2; exit 2 ;;
+        *) f="$a" ;;
+      esac
+    done
+    [ -n "$f" ] || { echo "usage: meeting-copilot eval FILE.jsonl [--yes] [--max-cost USD] [--out FILE]" >&2; exit 2; }
+    "$PY" "$APP" --eval "$f" ${yes[@]+"${yes[@]}"} ${extra[@]+"${extra[@]}"} ;;
   log)
     tail -n 30 "$LOG" 2>/dev/null || echo "no log yet: $LOG" ;;
   start)
