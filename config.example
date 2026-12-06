@@ -282,6 +282,10 @@
 # question for an answer at once. Nothing is sent before you tap Look; frames are deleted
 # when it stops (see README, "Look mode"). Default: the same as CAMERA.
 #MEETING_COPILOT_LOOK=
+# A transcript line that starts with this word is a question for the copilot, answered
+# like one typed in the Ask box, at the top of its list, with a search of SEARCH_DIRS
+# (see README, "Spoken questions"). Not set: pergunta. Empty or off: no spoken questions.
+#MEETING_COPILOT_QUESTION_WORD=pergunta
 # Most often a changed picture is looked at by the AI in Look mode, seconds (at least 3).
 #MEETING_COPILOT_LOOK_S=3
 # Seconds between two looks at the camera picture in Look mode (at least 2); as for

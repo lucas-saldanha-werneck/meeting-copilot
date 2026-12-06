@@ -511,6 +511,41 @@ needed. On by default when `MEETING_COPILOT_CAMERA=1` (`MEETING_COPILOT_LOOK=1` 
   leaving the page or locking the phone while it shows live video, or the copilot stopping), whatever
   `KEEP_FRAMES` says. Answers stay on the page until the next tap on Look; they are not saved with any meeting.
 
+## Spoken questions
+
+Say the trigger word at the start of a sentence and the rest is a question for the copilot, answered like one
+typed in the **Ask** box (the question field is always on the page; with Look off the answer is text only):
+"Pergunta: how much is the window cleaning contract per month?". The answer goes to the top of the **Ask**
+list, tagged *answer*, with your question above it.
+
+- **The word** is `MEETING_COPILOT_QUESTION_WORD`. Not set: `pergunta` (Portuguese for "question"). Any word or phrase works,
+  for example `question` or `hey copilot`. Set it to nothing
+  (`MEETING_COPILOT_QUESTION_WORD=`) or `off` to turn spoken questions off. Case and accents do not matter,
+  and a mark after the word is fine ("Pergunta:", "pergunta,", "Pergunta - ..."). A longer word ("perguntas")
+  or the word in the middle of a sentence does not count. It works for any speaker in the transcript.
+- **The notes** are searched too: the lines of your `SEARCH_DIRS` folders that match the words of the question
+  go to the AI with it (the same text search as the fact search, no extra AI call). This also holds for a
+  question you type. A question with no matching line is answered from the meeting's transcript and general
+  knowledge.
+- **A question cut in two lines.** Muesli cuts its lines in the middle of sentences. When the line with the
+  word looks cut (fewer than 3 words after it, or no `.`, `?` or `!` at the end), the copilot waits 4 s: the
+  next line of the same speaker that comes within them is joined to it, and the two go as one question. When
+  none comes, the first goes as it is. A line that starts with the word itself is never joined. A line that
+  is complete (ends in `.`, `?` or `!`) goes at once.
+- **Once only.** The same question (words, ignoring case and marks) is not answered again within an hour, so a
+  repeat, or a restart of the copilot that reads the meeting's lines again, does not make a second answer. Lines
+  said more than 90 s ago, and every line of the first read of a meeting the copilot joined late, ask nothing.
+  A question that comes while another is being answered waits for its turn (3 at most).
+- **The AI must be allowed for the meeting** (see `CONFIRM_AI`): the question carries the latest lines of the
+  transcript. With it off the copilot only logs that a question was heard. With Look on, the question goes to
+  the next Look round, with the picture, like a typed one.
+- **Speed.** Answers come from the fast Look model (`LOOK_FAST_MODEL`, haiku). During a live meeting a `claude -p`
+  waits ahead for the question (`LOOK_WARM`, 1 by default), so only the answer itself is waited for: 10 questions
+  over the notes took 1.8-3.2 s each (median 2.2 s, about US$0.0003 each, 5 Dec 2026); without the spare, 3.9-5.8 s.
+  A cut question adds up to 4 s of waiting for its second line. The log says
+  how long each one took after it was said (`ask: spoken question answered 2.4 s after it was said`; the question
+  itself is not logged).
+
 ## Open microphone
 
 Muesli warns "signal lost" (and a future auto-stop could end the recording) when no app uses the microphone. With
