@@ -7092,7 +7092,10 @@ class Live(unittest.TestCase):
         # the fake answers every question with a fact: right for the 2 cases with an answer, wrong for not_in_notes
         self.assertIn("accuracy: 2/3 = 66.7 %", p.stdout)
         self.assertRegex(p.stdout, r"time: median [\d.]+ s, p90 [\d.]+ s")
-        self.assertRegex(p.stdout, r"cost reported: \$0\.03\d* \(answers \$0\.0000, judge \$0\.03")
+        self.assertRegex(p.stdout, r"cost reported: \$0\.05\d* \(answers \$0\.02\d*, judge \$0\.03")
+        # the typed-question case went through the cascade: the fast answer and the fake check model's verdict
+        self.assertRegex(p.stdout, r"fast model alone: 1/1, median [\d.]+ s, p90 [\d.]+ s; final answer: 1/1, check done")
+        self.assertIn("check: agree 1, corrected 0", p.stdout)
         self.assertIn("WRONG fact-2 (doubtful)", p.stdout)
         self.assertIn("without the doubtful cases: 2/2", p.stdout)
         with open(out, encoding="utf-8") as f:
@@ -7667,7 +7670,7 @@ class SpokenQuestion(unittest.TestCase):
         with open(os.path.join(self.notes, "prices.md"), "w", encoding="utf-8") as f:
             f.write("Window cleaning contract: R$ 4.200 per month, renewed in March.\n")
         self.cfg = {"MEETING_COPILOT_DATA_DIR": os.path.join(self.t, "data"), "MEETING_COPILOT_SEARCH_DIRS": self.notes,
-                    "MEETING_COPILOT_CONFIRM_AI": "0"}
+                    "MEETING_COPILOT_CONFIRM_AI": "0", "MEETING_COPILOT_ASK_CHECK": "0"}   # one call per question
         self.use()
         self.calls = []
         patch = unittest.mock.patch.object(copilot, "run_claude", self.fake)
