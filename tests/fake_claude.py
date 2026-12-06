@@ -17,8 +17,7 @@ suggestions JSON. It ends at the end of its input. Test knobs (environment):
   FAKE_CLAUDE_REFUSE_KEY  1: a process started with ANTHROPIC_API_KEY answers "Credit balance is too low"
   (the eval judge: a one-shot call whose schema has "correct"; right when the ANSWER is nothing exactly for
    a REFERENCE of not_in_notes; costs 0.01)
-  FAKE_CLAUDE_VERDICT     the check model's call (schema with "verdict"): agree (default) or corrected; with
-                          corrected FAKE_CLAUDE_CORRECTION is its answer
+  FAKE_CLAUDE_VERDICT     the judge's call (schema with "verdict"): agree (default) or disagree
   FAKE_CLAUDE_WHERE       written in every entry as "where" (default "local"; the fake remote sets "remote")
   FAKE_CLAUDE_SILENT_MODEL a model name: a kept-open process started with that --model answers empty lists
 Every entry has "key": whether ANTHROPIC_API_KEY was set (never its value).
@@ -141,10 +140,10 @@ if "--json-schema" in argv and '"correct"' in argv[argv.index("--json-schema") +
     ok = (ans == "(nothing shown)") == (ref == "not_in_notes")
     print(json.dumps({"type": "result", "subtype": "success", "result": "", "total_cost_usd": 0.01,
                       "structured_output": {"correct": ok, "reason": "fake judge"}}))
-elif "--json-schema" in argv and '"verdict"' in argv[argv.index("--json-schema") + 1]:   # the answer check
+elif "--json-schema" in argv and '"verdict"' in argv[argv.index("--json-schema") + 1]:   # the judge of two answers
     v = os.environ.get("FAKE_CLAUDE_VERDICT", "agree")
     print(json.dumps({"type": "result", "subtype": "success", "result": "", "total_cost_usd": 0.02,
-                      "structured_output": {"verdict": v, "answer": os.environ.get("FAKE_CLAUDE_CORRECTION", "") if v == "corrected" else ""}}))
+                      "structured_output": {"verdict": v}}))
 elif "--json-schema" in argv:
     look = '"insight"' in argv[argv.index("--json-schema") + 1]    # the Look mode call
     res = {"type": "result", "subtype": "success", "result": "", "structured_output": LOOK if look else SUGGESTIONS,
