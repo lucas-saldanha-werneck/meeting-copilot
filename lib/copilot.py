@@ -54,7 +54,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.24.0"
+__version__ = "0.25.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -2736,6 +2736,7 @@ class AssistSession:
         self.goals_sent = None               # (objective, goal texts) as it last saw them
         self.turns = 0
         self.tokens = 0                      # context size at its last answer
+        self.cost_total = 0.0                # US$ claude reported for this process so far (it is cumulative)
         self.spawns = 0
         self.mode = ""                       # "api credit" or "subscription (...)"
         self.pause: Path | None = None       # the API credit pause file to write if the API refuses
@@ -2784,6 +2785,7 @@ class AssistSession:
         self.proc, self.events, self.stderr, self.owner, self.started = p, q, err, owner, _mono()
         self.prompt, self.model = prompt, model
         self.seeded, self.sent_upto, self.goals_sent, self.turns, self.tokens = False, 0, None, 0, 0
+        self.cost_total = 0.0
         self.spawns += 1
 
     @staticmethod
@@ -2912,6 +2914,16 @@ class AssistSession:
         parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
         return "\n\n".join(parts), upto
 
+    def cost_since(self, reported) -> tuple[float | None, float | None]:
+        """(this round's cost, the process's total) from `total_cost_usd`, which claude keeps adding up over the
+        whole life of a kept-open process. Call with self.lock held. A process's first round is its whole value."""
+        if not isinstance(reported, (int, float)):
+            return None, None
+        total = float(reported)
+        rnd = total - self.cost_total if total >= self.cost_total else total   # smaller: a counter that restarted
+        self.cost_total = total
+        return round(rnd, 7), round(total, 7)
+
     def _wait(self, q: queue.Queue, timing: dict, sent: float, first_s: float, total_s: float) -> dict:
         first = None
         while True:
@@ -3037,6 +3049,7 @@ class AssistSession:
                     self.tokens = sum(int(u.get(k) or 0) for k in (
                         "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
                     tokens = self.tokens
+                    cost_round, cost_total = self.cost_since(res.get("total_cost_usd"))
                     rotate = tokens >= ROTATE_TOKENS or self.turns >= ROTATE_TURNS
                     if rotate:
                         self._replace(mid)
@@ -3047,7 +3060,7 @@ class AssistSession:
                           f"{tokens} tokens of context", flush=True)
                 timing["tokens"] = tokens
                 return {"reply": parse_reply(res.get("result")), "text": str(res.get("result") or ""),
-                        "frames": send, "cost": res.get("total_cost_usd")}
+                        "frames": send, "cost": cost_round, "cost_total": cost_total}
 
 
 SESSION = AssistSession()
@@ -3115,7 +3128,7 @@ def assist_round(queued: float | None = None) -> None:
     model = S.model   # a round that ends after a switch on the page does not count for the new model
     row = {"meeting": mid, "event": min(events, default=t0), "last_event": max(events, default=t0),
            "speech": max(speech) if speech else None, "start": t0}
-    used, cost, err = frames, None, None
+    used, cost, cost_total, err = frames, None, None, None
     try:
         if S.use_session:
             got = SESSION.round(mid, snap, timing, frames, frames_seen)
@@ -3123,6 +3136,7 @@ def assist_round(queued: float | None = None) -> None:
                 print(f"{clock(now())} AI answer dropped (AI stopped or meeting changed)", flush=True)
                 return
             r, used, cost = got["reply"], got["frames"], got.get("cost")
+            cost_total = got.get("cost_total")
             if r is None:   # never breaks the round: that answer is dropped, the lines count as seen
                 print(f"{clock(now())} assist: the AI answer was not JSON, dropped: {got['text'][:200]!r}", flush=True)
                 r = {}
@@ -3152,7 +3166,9 @@ def assist_round(queued: float | None = None) -> None:
         if err:
             row["error"] = err
         if isinstance(cost, (int, float)):
-            row["cost_usd"] = cost
+            row["cost_usd"] = cost   # this round only
+        if isinstance(cost_total, (int, float)):
+            row["cost_process_usd"] = cost_total   # the kept-open process so far
         done = record_round(row, timing)
     ts = end
     with E.lock:
