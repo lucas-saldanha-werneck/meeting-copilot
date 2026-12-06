@@ -212,6 +212,9 @@
 # Seconds the remote search may take; slower, failed (or python3/ripgrep missing there) and
 # this round and the next ones for REMOTE_RETRY_S search here instead.
 #MEETING_COPILOT_FACT_SEARCH_REMOTE_S=3
+# 1 (default): the search program stays running on the server between rounds (started ahead during a meeting),
+# so a search is one round trip on the open connection (about 0.4 s less). 0: one ssh call per search.
+#MEETING_COPILOT_FACT_SERVER=1
 # The command that starts python3 there (it gets the search program on stdin, so
 # docker exec needs -i; ripgrep must be on its PATH). Empty: REMOTE with its last
 # word (claude or /path/claude) made plain python3, found on that machine's PATH

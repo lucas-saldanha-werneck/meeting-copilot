@@ -14,6 +14,7 @@ name; the Mac adds its own counts and scores every line again with the same form
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import zlib
 
 LINE_CHARS = 300          # shown of one line found: a window around its words (a .jsonl line can be a whole
                           # conversation)
@@ -287,6 +289,27 @@ def main(argv: list[str]) -> int:
         sys.stderr.write(f"factrank: {type(ex).__name__}: {ex}\n")
         return 3
     sys.stdout.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+def serve(stdin=None, stdout=None) -> int:
+    """The kept-open form: one JSON request a line on stdin, one JSON answer a line on stdout (remote_search's,
+    or {"error": why}), as base64(zlib(JSON)); ends when stdin does. The Mac keeps it running between questions, so a search costs one
+    round trip on the open connection, not a new ssh channel, docker exec and python start (0.5 s)."""
+    stdin = stdin or sys.stdin.buffer
+    stdout = stdout or sys.stdout.buffer
+    for raw in iter(stdin.readline, b""):
+        if not raw.strip():
+            continue
+        try:
+            out = remote_search(json.loads(raw))
+        except (OSError, ValueError, KeyError, IndexError, RuntimeError, subprocess.SubprocessError) as ex:
+            out = {"error": f"{type(ex).__name__}: {ex}"}
+        # one line of base64(zlib(JSON)): a 20 KB answer is 5 KB, which crosses a 140 ms link in one flight
+        # (the 20 KB took two: +0.13 s)
+        raw_out = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        stdout.write(base64.b64encode(zlib.compress(raw_out, 3)) + b"\n")
+        stdout.flush()
     return 0
 
 
