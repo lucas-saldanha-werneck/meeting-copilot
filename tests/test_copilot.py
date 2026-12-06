@@ -1991,8 +1991,9 @@ class LanHttps(unittest.TestCase):
         self.assertEqual(code, 409)
         self.assertIn(b"claude command not found", body)
 
-    def ask_cascade_run(self, opus, haiku_text="Forty-two.", **settings):
-        """A question through ask_text_run with the fast and the check model faked; returns (calls, item, rows)."""
+    def ask_cascade_run(self, opus, haiku_text="Forty-two.", judge="agree", **settings):
+        """A question through ask_text_run with the fast model, the check model (answers blind) and the judge
+        faked; returns (calls, item, rows)."""
         copilot.S.claude = "/bin/true"
         for k, v in settings.items():
             self.addCleanup(setattr, copilot.S, k, getattr(copilot.S, k))
@@ -2002,11 +2003,15 @@ class LanHttps(unittest.TestCase):
         calls = []
 
         def fake(system_prompt, message, model, **kw):
-            calls.append((model, message))
+            calls.append((model, message, kw.get("schema")))
+            if kw.get("schema") is copilot.SCHEMA_ASK_JUDGE:
+                if isinstance(judge, Exception):
+                    raise judge
+                return {"structured_output": {"verdict": judge}, "total_cost_usd": 0.001}
             if model == "opus":
                 if isinstance(opus, Exception):
                     raise opus
-                return {"structured_output": opus, "total_cost_usd": 0.03}
+                return {"structured_output": {"items": [{"kind": "answer", "text": opus}]}, "total_cost_usd": 0.03}
             return {"structured_output": {"items": [{"kind": "answer", "text": haiku_text}]}, "total_cost_usd": 0.002}
         notes = []
         with unittest.mock.patch.object(copilot, "run_claude", fake), \
@@ -2022,32 +2027,58 @@ class LanHttps(unittest.TestCase):
             rows += [json.loads(x) for x in f.read_text().splitlines()]
         return calls, copilot.E.look_items[-1], rows
 
-    def test_ask_check_agrees_puts_a_check_mark(self):
-        calls, item, rows = self.ask_cascade_run({"verdict": "agree"})
-        self.assertEqual(sorted(c[0] for c in calls), ["haiku", "opus"])
+    def test_ask_check_is_blind_and_agreement_puts_a_check_mark(self):
+        calls, item, rows = self.ask_cascade_run("It is forty-two.", judge="agree")
+        self.assertEqual(sorted(c[0] for c in calls), ["haiku", "haiku", "opus"])   # fast, check model, judge
         opus_msg = next(c[1] for c in calls if c[0] == "opus")
-        self.assertIn("## FAST ANSWER\nForty-two.", opus_msg)
+        fast_msg = next(c[1] for c in calls if c[0] == "haiku" and c[2] is copilot.SCHEMA_LOOK)
+        self.assertEqual(opus_msg, fast_msg)                     # the same message: the check model is blind
+        self.assertNotIn("Forty-two", opus_msg)
+        self.assertNotIn("FAST ANSWER", opus_msg)
         self.assertIn("## NOTES FOUND", opus_msg)
+        judge_msg = next(c[1] for c in calls if c[2] is copilot.SCHEMA_ASK_JUDGE)
+        self.assertIn("Forty-two.", judge_msg)
+        self.assertIn("It is forty-two.", judge_msg)
         self.assertEqual((item["text"], item["check"]), ("Forty-two.", "ok"))
-        self.assertEqual((rows[-1]["verdict"], rows[-1]["fast_model"], rows[-1]["check_model"]), ("agree", "haiku", "opus"))
-        self.assertGreater(rows[-1]["check_cost"], rows[-1]["fast_cost"])
+        r = rows[-1]
+        self.assertEqual((r["verdict"], r["fast_model"], r["check_model"], r["judge_model"], r["judge_how"]),
+                         ("agree", "haiku", "opus", "haiku", "model"))
+        self.assertGreater(r["opus_cost"], r["fast_cost"])
+        self.assertGreater(r["judge_cost"], 0)
+        self.assertIsNotNone(r["opus_s"])
+        self.assertIsNotNone(r["judge_s"])
         self.assertEqual(copilot.E.public()["look"]["items"][-1]["check"], "ok")
 
-    def test_ask_check_corrects_puts_the_answer_on_top(self):
-        _, item, rows = self.ask_cascade_run({"verdict": "corrected", "answer": "Forty-three."})
+    def test_ask_check_disagreement_puts_the_check_models_answer_on_top(self):
+        _, item, rows = self.ask_cascade_run("Forty-three.", judge="disagree")
         self.assertEqual((item["text"], item["check"], item["opus"]), ("Forty-two.", "corrected", "Forty-three."))
-        self.assertEqual(rows[-1]["verdict"], "corrected")
-        # a correction without text corrects nothing
-        _, item, _ = self.ask_cascade_run({"verdict": "corrected", "answer": ""})
-        self.assertEqual(item["check"], "ok")
+        self.assertEqual(rows[-1]["verdict"], "disagree")
+
+    def test_ask_check_needs_no_judge_when_the_answers_are_the_same(self):
+        for opus, how in (("forty-two", "same"), ("It is 1.200,00 reais.", "numbers")):
+            calls, item, rows = self.ask_cascade_run(opus, haiku_text="Forty-two." if how == "same" else "R$ 1200",
+                                                     judge=RuntimeError("must not be called"))
+            self.assertEqual(sorted(c[0] for c in calls), ["haiku", "opus"])
+            self.assertEqual((item["check"], rows[-1]["verdict"], rows[-1]["judge_how"]), ("ok", "agree", how))
+            self.assertEqual(rows[-1]["judge_cost"], 0.0)
+
+    def test_answer_numbers(self):
+        n = copilot.answer_numbers
+        self.assertEqual(n("R$ 1.200,00"), n("1200"))
+        self.assertEqual(n("1,200 units"), n("1.200"))
+        self.assertEqual(n("3,5 h"), n("3.50 h"))
+        self.assertNotEqual(n("port 8443"), n("port 8444"))
+        self.assertEqual(n("none here"), frozenset())
 
     def test_ask_check_failing_leaves_the_fast_answer_unmarked(self):
         _, item, rows = self.ask_cascade_run(RuntimeError("opus is down"))
         self.assertEqual((item["text"], item["check"]), ("Forty-two.", ""))
         self.assertEqual(rows[-1]["verdict"], "failed")
+        _, item, rows = self.ask_cascade_run("Forty-three.", judge=RuntimeError("judge is down"))
+        self.assertEqual((item["text"], item["check"], rows[-1]["verdict"]), ("Forty-two.", "", "failed"))
 
     def test_ask_check_can_be_turned_off(self):
-        calls, item, rows = self.ask_cascade_run({"verdict": "corrected", "answer": "x"}, ask_check=False)
+        calls, item, rows = self.ask_cascade_run("x", judge="disagree", ask_check=False)
         self.assertEqual([c[0] for c in calls], ["haiku"])
         self.assertEqual((item["text"], item["check"]), ("Forty-two.", ""))
         self.assertEqual(rows[-1]["check_model"], "")
@@ -2055,9 +2086,12 @@ class LanHttps(unittest.TestCase):
     def test_ask_check_settings(self):
         d = copilot.Settings({})
         self.assertEqual((d.ask_check, d.ask_fast_model, d.ask_check_model, d.ask_check_timeout_s), (True, "haiku", "opus", 20.0))
+        self.assertEqual((d.ask_judge_model, d.ask_judge_timeout_s, d.ask_judge_warm), ("haiku", 10.0, True))
         o = copilot.Settings({"MEETING_COPILOT_ASK_CHECK": "0", "MEETING_COPILOT_ASK_FAST_MODEL": "sonnet",
-                              "MEETING_COPILOT_ASK_CHECK_MODEL": "fable"})
-        self.assertEqual((o.ask_check, o.ask_fast_model, o.ask_check_model), (False, "sonnet", "fable"))
+                              "MEETING_COPILOT_ASK_CHECK_MODEL": "fable", "MEETING_COPILOT_ASK_JUDGE_MODEL": "sonnet",
+                              "MEETING_COPILOT_ASK_JUDGE_WARM": "0"})
+        self.assertEqual((o.ask_check, o.ask_fast_model, o.ask_check_model, o.ask_judge_model, o.ask_judge_warm),
+                         (False, "sonnet", "fable", "sonnet", False))
 
     def test_look_needs_its_own_tap_and_no_meeting(self):
         copilot.S.claude = "/bin/true"                       # Look refuses to start without a claude command
@@ -7092,10 +7126,12 @@ class Live(unittest.TestCase):
         # the fake answers every question with a fact: right for the 2 cases with an answer, wrong for not_in_notes
         self.assertIn("accuracy: 2/3 = 66.7 %", p.stdout)
         self.assertRegex(p.stdout, r"time: median [\d.]+ s, p90 [\d.]+ s")
-        self.assertRegex(p.stdout, r"cost reported: \$0\.05\d* \(answers \$0\.02\d*, judge \$0\.03")
-        # the typed-question case went through the cascade: the fast answer and the fake check model's verdict
-        self.assertRegex(p.stdout, r"fast model alone: 1/1, median [\d.]+ s, p90 [\d.]+ s; final answer: 1/1, check done")
-        self.assertIn("check: agree 1, corrected 0", p.stdout)
+        self.assertRegex(p.stdout, r"cost reported: \$0\.04\d* \(answers \$0\.00\d*, judge \$0\.04")
+        # the typed-question case went through the cascade: both models give the same answer, no judge call
+        self.assertIn("fast model alone: 1/1; final answer: 1/1; check model alone: 1/1", p.stdout)
+        self.assertIn("cascade: judge agree 1, disagree 0", p.stdout)
+        self.assertIn("fast errors caught by the check model 0 of 0", p.stdout)
+        self.assertRegex(p.stdout, r"time: fast median [\d.]+ s, p90 [\d.]+ s; check model median")
         self.assertIn("WRONG fact-2 (doubtful)", p.stdout)
         self.assertIn("without the doubtful cases: 2/2", p.stdout)
         with open(out, encoding="utf-8") as f:
@@ -7105,7 +7141,7 @@ class Live(unittest.TestCase):
         texts = [c.get("stdin") or "" for c in self.claude_calls()]
         self.assertTrue(any("When does the current contract end?" in t and "## NEW" in t for t in texts))
         self.assertTrue(any("## QUESTION\nWhat port does the error mention?" in t and "port 8443" in t for t in texts))
-        self.assertEqual(sum("## REFERENCE" in t for t in texts), 3)
+        self.assertEqual(sum("## REFERENCE" in t for t in texts), 4)   # 3 cases + the check model's own answer
         self.assertFalse(os.path.exists(os.path.join(self.t, "data", "meeting-copilot", "latency")))
 
     def test_eval_rejects_a_bad_cases_file(self):
