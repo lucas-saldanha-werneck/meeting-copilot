@@ -44,6 +44,7 @@ import threading
 import time
 import traceback
 import unicodedata
+import zlib
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -55,7 +56,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.28.2"
+__version__ = "0.28.3"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1076,6 +1077,9 @@ class Settings:
                                 "a REMOTE ending in claude (or MEETING_COPILOT_REMOTE_PYTHON): the text search runs here")
         self.fact_search_where = "remote" if where != "local" and can else "local"
         self.fact_search_remote_s = self._num(g, "FACT_SEARCH_REMOTE_S", 3.0)
+        # FACT_SERVER: keep the remote search program running there between rounds (one round trip a search,
+        # 0.4 s less than a new ssh channel + docker exec + python each time); 0: one call per search
+        self.fact_server = g("FACT_SERVER", "1").strip().lower() not in ("0", "off", "no", "false")
         # FACT_RECENT_MIN: with the remote search, the files changed here in the last minutes (the server's copy
         # may not have them yet) are searched here at the same time; 0: off
         try:
@@ -3441,6 +3445,112 @@ def factrank_source() -> bytes:
     return _FACTRANK_SRC[0]
 
 
+FACT_SERVER_BOOT = ("import sys;n=int(sys.stdin.buffer.readline());g={'__name__':'factrank_serve'};"
+                    "exec(compile(sys.stdin.buffer.read(n),'factrank.py','exec'),g);sys.exit(g['serve']())")
+
+
+class FactServer:
+    """lib/factrank.py kept running on the remote machine (REMOTE_PYTHON -I -c FACT_SERVER_BOOT, the source sent
+    on its stdin once): one JSON request a line, one JSON answer a line. A search through it costs one round
+    trip on the open ssh connection (0.15 s), not a new channel, docker exec and python start (0.5 s). One
+    request at a time; when it is busy, gone or failed, the caller makes its own one-shot call."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.proc: subprocess.Popen | None = None
+        self.key: tuple | None = None
+        self.answers: queue.Queue = queue.Queue()
+
+    @staticmethod
+    def command() -> list[str]:
+        return remote_command(["-I", "-c", FACT_SERVER_BOOT], base=S.remote_python)
+
+    def _reader(self, p: subprocess.Popen, answers: queue.Queue) -> None:
+        try:
+            for line in iter(p.stdout.readline, b""):
+                answers.put(line)
+        except (OSError, ValueError):
+            pass
+        answers.put(None)
+
+    def _start(self) -> None:
+        cmd = self.command()
+        key = tuple(cmd)
+        p, answers = self.proc, self.answers
+        if p is not None and self.key == key and p.poll() is None:
+            return
+        self._stop()
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             start_new_session=os.name == "posix")
+        src = factrank_source()
+        self.proc, self.key, self.answers = p, key, queue.Queue()
+        threading.Thread(target=self._reader, args=(p, self.answers), daemon=True).start()
+        try:
+            p.stdin.write(str(len(src)).encode() + b"\n" + src)
+            p.stdin.flush()
+        except (OSError, ValueError):
+            self._stop()
+            raise
+
+    def _stop(self) -> None:
+        p, self.proc, self.key = self.proc, None, None
+        if p is not None:
+            stop_claude(p)       # the process and its group, then the pipes
+
+    def warm(self) -> None:
+        """Starts it ahead (the first search then waits for no start); never raises."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            self._start()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.lock.release()
+
+    def stop(self) -> None:
+        with self.lock:
+            self._stop()
+
+    def ask(self, req: dict, timeout: float) -> dict | None:
+        """The answer to one search request; None when this server cannot take it now (busy, would not start,
+        died: the caller searches the one-shot way). Raises subprocess.TimeoutExpired when it did not answer in
+        time (it is stopped), RuntimeError when it answered with an error."""
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
+            try:
+                self._start()
+                p, answers = self.proc, self.answers
+                p.stdin.write(json.dumps(req, separators=(",", ":")).encode("utf-8") + b"\n")
+                p.stdin.flush()
+            except (OSError, ValueError):
+                self._stop()
+                return None
+            try:
+                line = answers.get(timeout=timeout)
+            except queue.Empty:
+                self._stop()
+                raise subprocess.TimeoutExpired(self.command(), timeout) from None
+            if line is None:
+                self._stop()
+                return None
+            try:
+                out = json.loads(zlib.decompress(base64.b64decode(line)))
+            except (ValueError, zlib.error):
+                self._stop()
+                return None
+            out["_bytes"] = len(line)
+            if "error" in out:
+                raise RuntimeError(str(out["error"])[:150])
+            return out
+        finally:
+            self.lock.release()
+
+
+FACT_SERVER = FactServer()
+atexit.register(FACT_SERVER.stop)
+
 FACT_REQ_MAX_BYTES = 100_000     # the request is one argument there (Linux: at most 128 KB for one)
 
 
@@ -3463,19 +3573,26 @@ def _remote_ranked(terms: list[str], weights: list[float] | None, n: int, dirs: 
         arg = json.dumps(req, separators=(",", ":"))
         print(f"{clock(now())} data: {len(ex)} recent files are too many to leave out of the remote search; "
               "their lines may count twice this round", flush=True)
-    args = remote_command(["-I", "-", arg], base=S.remote_python)
-    p = subprocess.run(args, input=factrank_source(), capture_output=True, timeout=S.fact_search_remote_s)
-    if p.returncode != 0:      # ssh failed (255); no python3 there (127); the search failed there (3)
-        raise RuntimeError(f"exit {p.returncode}: " + p.stderr.decode("utf-8", "replace").strip()[-150:])
+    served = FACT_SERVER.ask(req, S.fact_search_remote_s) if S.fact_server else None
+    if served is not None:
+        out, nbytes = served, int(served.pop("_bytes", 0))
+        p = None
+    else:
+        args = remote_command(["-I", "-", arg], base=S.remote_python)
+        p = subprocess.run(args, input=factrank_source(), capture_output=True, timeout=S.fact_search_remote_s)
+        if p.returncode != 0:      # ssh failed (255); no python3 there (127); the search failed there (3)
+            raise RuntimeError(f"exit {p.returncode}: " + p.stderr.decode("utf-8", "replace").strip()[-150:])
+        out, nbytes = None, len(p.stdout)
     try:
-        out = json.loads(p.stdout)
+        if out is None:
+            out = json.loads(p.stdout)
         counts, total = [int(c) for c in out["counts"]], int(out["total"])
         if len(counts) != len(terms):
             raise ValueError("counts for other words")
         raw = list(out["hits"])
         warning = str(out.get("warning") or "")
     except (ValueError, KeyError, TypeError, AttributeError) as ex:
-        raise RuntimeError(f"unreadable answer ({ex}): {p.stdout[:60]!r}") from None
+        raise RuntimeError(f"unreadable answer ({ex}): {(p.stdout if p else b'')[:60]!r}") from None
     if warning:
         print(f"{clock(now())} data: remote text search: {warning[:200]}", flush=True)
     back = sorted(pairs, key=lambda x: -len(x[1]))       # the deepest remote folder first
@@ -3498,7 +3615,7 @@ def _remote_ranked(terms: list[str], weights: list[float] | None, n: int, dirs: 
             continue
         if lp and all(i in ok for i in hit["ids"] + hit["pids"]):
             hits.append(hit)
-    return {"counts": counts, "total": total, "hits": hits, "bytes": len(p.stdout), "warning": warning}
+    return {"counts": counts, "total": total, "hits": hits, "bytes": nbytes, "warning": warning}
 
 
 def _search_hits(terms: list[str], dirs: list[Path], skip: list[str], rg: str | None, remote: bool,
@@ -4391,6 +4508,7 @@ def ask_keep_warm() -> None:
         want = bool(S.look_warm and S.claude and E.meeting is not None and E.ai_allowed())
     if not want:
         ASK_SPARE.stop()
+        FACT_SERVER.stop()
         return
     t = _mono()
     if t - _ask_warm_at[0] < ASK_WARM_EVERY_S:
@@ -4398,6 +4516,8 @@ def ask_keep_warm() -> None:
     _ask_warm_at[0] = t
     ASK_SPARE.arm()
     ask_spare_fill()
+    if S.fact_server and S.fact_search_where == "remote" and S.search_dirs and REMOTE.use():
+        FACT_SERVER.warm()      # the notes search of the next question needs no ssh channel or python start
 
 
 def ask_text_run(q: str, said_at: float | None = None, source: str = "typed") -> None:

@@ -4669,6 +4669,7 @@ class FactSearchRemote(unittest.TestCase):
         copilot.FactRemote.off_until = 0.0
 
     def tearDown(self):
+        copilot.FACT_SERVER.stop()
         copilot.S, env, copilot.FactRemote.off_until = self.old
         os.environ.clear()
         os.environ.update(env)
@@ -4685,7 +4686,8 @@ class FactSearchRemote(unittest.TestCase):
                "MEETING_COPILOT_SEARCH_DIRS": os.pathsep.join(map(str, self.dirs)),
                "MEETING_COPILOT_REMOTE": f"{self.ssh} myserver {os.path.dirname(self.rg)}/claude",
                "MEETING_COPILOT_REMOTE_PATHS": f"{self.notes}={self.server}",
-               "MEETING_COPILOT_FACT_SEARCH_REMOTE_S": "2", "MEETING_COPILOT_REMOTE_RETRY_S": "30"}
+               "MEETING_COPILOT_FACT_SEARCH_REMOTE_S": "2", "MEETING_COPILOT_REMOTE_RETRY_S": "30",
+               "MEETING_COPILOT_FACT_SERVER": "0"}     # one call per search (its own tests turn it on)
         cfg.update({"MEETING_COPILOT_" + k: v for k, v in extra.items()})
         copilot.S = copilot.Settings(cfg)
         return copilot.S
@@ -4908,6 +4910,41 @@ class FactSearchRemote(unittest.TestCase):
                            input=copilot.factrank_source(), capture_output=True, timeout=20)
         self.assertEqual((p.returncode, p.stdout), (3, b""))
         self.assertIn(b"FileNotFoundError", p.stderr)
+
+    def test_kept_open_server_answers_like_the_one_shot_call(self):
+        # FACT_SERVER: one ssh call for many searches, the same lines as one call each
+        self.real_rg()
+        self.settings(FACT_SERVER="0")
+        one, where, _ = self.search(["zorblax"])
+        self.assertEqual(where, "remote")
+        before = self.calls()
+        self.settings(FACT_SERVER="1")
+        a, where, _ = self.search(["zorblax"])
+        b, where_b, _ = self.search(["zorblax"])
+        self.assertEqual((where, where_b), ("remote", "remote"))
+        self.assertEqual(self.calls() - before, 1)          # started once, used twice
+        self.assertEqual(a, one)
+        self.assertEqual(b, one)
+        self.assertTrue(one)
+
+    def test_kept_open_server_restarts_and_falls_back(self):
+        self.real_rg()
+        self.settings(FACT_SERVER="1")
+        first, where, _ = self.search(["zorblax"])
+        self.assertEqual(where, "remote")
+        copilot.FACT_SERVER.proc.kill()                      # it died between two questions
+        copilot.FACT_SERVER.proc.wait()
+        again, where, _ = self.search(["zorblax"])
+        self.assertEqual((where, again), ("remote", first))
+        # busy (another search holds it): this one makes its own call
+        before = self.calls()
+        with copilot.FACT_SERVER.lock:
+            busy, where, _ = self.search(["zorblax"])
+        self.assertEqual((where, busy, self.calls() - before), ("remote", first, 1))
+        # an error there reaches the caller like the one-shot call's: this machine searches instead
+        self.script(self.rg, 'exit 9')
+        found, where, log = self.search(["zorblax"], rg=None)
+        self.assertEqual(where, "local-remote-failed")
 
     def test_remote_ranking_equals_the_local_one(self):
         # one implementation: the same notes give the same lines, scores and context both ways
