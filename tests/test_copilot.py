@@ -7323,6 +7323,18 @@ class FastSayThis(unittest.TestCase):
         wake.start()
         self.addCleanup(wake.stop)
 
+    def test_round_cost_is_the_difference_within_one_process(self):
+        # claude's total_cost_usd adds up over a kept-open process's whole life: a round's cost is the step
+        ses = copilot.AssistSession()
+        got = [ses.cost_since(v) for v in (0.0150, 0.0190, 0.0310)]
+        self.assertEqual([round(r, 4) for r, _ in got], [0.0150, 0.0040, 0.0120])   # the first round: all of it
+        self.assertEqual([round(t, 4) for _, t in got], [0.0150, 0.0190, 0.0310])
+        self.assertAlmostEqual(sum(r for r, _ in got), got[-1][1], places=6)       # the rounds add up to the total
+        self.assertEqual(ses.cost_since(None), (None, None))
+        ses.cost_total = 0.0                                                         # a new process starts again
+        self.assertEqual(ses.cost_since(0.012)[0], 0.012)
+        self.assertEqual(ses.cost_since(0.005)[0], 0.005)                            # a counter that went down
+
     def test_assist_line_s_defaults_to_assist_s(self):
         copilot.S = copilot.Settings({"MEETING_COPILOT_ASSIST_S": "6"})
         self.assertEqual(copilot.S.assist_line_s, 6.0)

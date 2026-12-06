@@ -581,6 +581,10 @@ it used the meeting's start time plus Muesli's seconds, which fall behind the cl
 the real figure was ~10 s; the label itself can be ~2 s early, so it reads a little high), and
 `meeting-copilot status` sums up the latest one.
 
+`cost_usd` is the cost of that round alone; `cost_process_usd` is what the kept-open process has cost so far (claude
+reports it as a running total, and until 0.25.0 the log and the bench summed it as if it were per round, which
+read many times too high: a round costs about US$0.002-0.003).
+
 Where the seconds go, from the end of a sentence to "Say this" on the page (measured 2026-12-05 on a
 MacBook Air with Muesli 0.8.6 and test sentences played through the speakers): Muesli cuts the live audio
 in pieces of 3-5 s and writes a piece's line about 1 s after it closes, so a line lands 1-5 s after the
