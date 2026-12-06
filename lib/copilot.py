@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import ssl
+import struct
 import threading
 import time
 import traceback
@@ -54,7 +55,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.27.0"
+__version__ = "0.28.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -67,6 +68,9 @@ WINDOW_S = 180             # how much of the conversation the AI sees
 AI_TIMEOUT_S = 30          # one spawned `claude -p` suggestions call (start-up under load took up to 12 s)
 DATA_TIMEOUT_S = 40        # one fact search with tools (usually 10-15 s); it has its own queue
 QUESTION_WORD = "pergunta"   # the default spoken trigger (the word is configurable: MEETING_COPILOT_QUESTION_WORD)
+OWN_MODES = ("off", "always", "auto")   # own transcription (MEETING_COPILOT_OWN_TRANSCRIPTION, the page's ⚙)
+OWN_MODE_LABELS = {"off": "Off", "always": "Always", "auto": "Only if Muesli stops"}
+DEEPGRAM_URL = "wss://api.deepgram.com/v1/listen"
 LOOK_TIMEOUT_S = 90        # one Look call (6-9 s on a quiet Mac; a Mac out of memory needed more than 30 s
                            # only to start `claude`); MEETING_COPILOT_LOOK_TIMEOUT_S sets another value
 ROTATE_TOKENS = 40000      # the kept-open suggestions process starts fresh past this context size
@@ -693,6 +697,31 @@ def typesafe_key(key_file: str = "", notices: list | None = None) -> str:
         return ""
 
 
+DEEPGRAM_KEY_ENV = "MEETING_COPILOT_DEEPGRAM_KEY"
+
+
+def deepgram_key(notices: list | None = None) -> str:
+    """The Deepgram API key, the reserve of the own transcription: MEETING_COPILOT_DEEPGRAM_KEY, else the first
+    line of the file MEETING_COPILOT_DEEPGRAM_KEY_FILE names (refused when others can read it). Read where it is
+    used and never kept in a setting, a log line, /state or a command line."""
+    k = os.environ.get(DEEPGRAM_KEY_ENV, "").strip()
+    if k or not S.deepgram_key_file:
+        return k
+    path = S.deepgram_key_file
+    try:
+        if os.name == "posix" and os.stat(path).st_mode & 0o077:
+            if notices is not None:
+                notices.append("MEETING_COPILOT_DEEPGRAM_KEY_FILE is readable by others: run chmod 600 on it "
+                               "(the key is not used)")
+            return ""
+        with open(path, encoding="utf-8") as f:
+            return (f.readline() or "").strip()
+    except OSError:
+        if notices is not None:
+            notices.append("MEETING_COPILOT_DEEPGRAM_KEY_FILE could not be read")
+        return ""
+
+
 # The LAN listener answers only these client addresses: loopback and the private ranges.
 LAN_NETS = tuple(ipaddress.ip_network(n) for n in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
@@ -951,6 +980,28 @@ class Settings:
         qw = cfg.get("MEETING_COPILOT_QUESTION_WORD")
         qw = QUESTION_WORD if qw is None else qw.strip()
         self.question_word = "" if qw.lower() in ("off", "0", "no", "none") else qw
+        self.config_question_word = self.question_word   # the page's ⚙ may replace it (see load_page_settings)
+        # Own transcription: the copilot transcribes the Mac's microphone itself (the page on the Mac records it)
+        # when Muesli stops writing. OWN_TRANSCRIPTION: off | always | auto (only if Muesli stops; the default).
+        # ASR: the command that starts the transcription server (tools/asr), e.g.
+        # ssh myserver docker exec -i copilot-asr python3 /app/asr_server.py. Deepgram is the reserve when it
+        # fails, with a key (see deepgram_key). Neither: own transcription is not set up.
+        mode = g("OWN_TRANSCRIPTION", "auto").strip().lower()
+        if mode not in OWN_MODES:
+            self.notices.append(f"MEETING_COPILOT_OWN_TRANSCRIPTION must be off, always or auto, using auto: {mode}")
+            mode = "auto"
+        self.own_mode = self.config_own_mode = mode
+        try:
+            self.asr = shlex.split(g("ASR"))
+        except ValueError as ex:
+            self.notices.append(f"MEETING_COPILOT_ASR could not be read ({ex}): no own transcription server")
+            self.asr = []
+        # Muesli counts as stopped after this long with no new line during a live meeting (or 2 read errors)
+        self.asr_stall_s = self._num(g, "ASR_STALL_S", 25.0)
+        dk = g("DEEPGRAM_KEY_FILE").strip()
+        self.deepgram_key_file = _expand(dk) if dk else ""
+        self.deepgram_url = g("DEEPGRAM_URL", DEEPGRAM_URL)
+        self.deepgram_language = g("DEEPGRAM_LANGUAGE", "multi")
         # Look in two passes: a fast model answers every round; a deep model re-checks, in the background, when
         # the gate says a question is on the screen or a question was typed. LOOK_FAST_MODEL empty: MODEL.
         # LOOK_DEEP_MODEL empty (or off): no deep pass. The gate (Jev) needs a TypeSafe key, see typesafe_key().
@@ -1581,8 +1632,9 @@ class State:
 
     def reset(self, meeting: dict | None) -> None:
         self.meeting = meeting            # {id, title, start}
-        self.lines: list[dict] = []       # {id, who, start, end, text}
+        self.lines: list[dict] = []       # {id, who, start, end, text}, src "own" for the own transcription's
         self.last_id = 0
+        self.muesli_last = 0              # the last Muesli line read (its id in Muesli's database)
         self.goal = ""
         self.goals: list[dict] = []       # {text, covered}
         self.say: list[dict] = []         # {text, ts, id}: id "s1", "s2"... is what a later answer names in "replaces"
@@ -1679,6 +1731,7 @@ class State:
                     "frames_used": dict(self.frames_used),
                 },
                 "mic": self.mic_public(),
+                "own": OWN.public(),
                 "look": {
                     "enabled": S.look, "on": S.look and self.look_on, "look_s": S.look_s,
                     "camera_s": S.look_camera_s, "busy": QL.busy, "msg": self.look_msg,
@@ -5043,6 +5096,665 @@ def mic_loop() -> None:
         time.sleep(1)
 
 
+# ---------------------------------------------------------------- own transcription
+# When Muesli stops writing during a live meeting (no new line for ASR_STALL_S, or its database cannot be read),
+# the copilot transcribes the Mac's microphone itself: the page on the Mac records it (MediaRecorder, WebM/Opus)
+# and sends half-second pieces to POST /own/audio; they go to the transcription server (Parakeet on a server,
+# tools/asr) through one `ssh ... docker exec -i` per capture, or to Deepgram (the reserve, with a key). Its lines
+# join the same list as Muesli's (src "own"). One source at a time: while Muesli writes, the own lines are kept
+# aside (OWN_BUFFER_S) and only fill the gap when Muesli stops; a Muesli line that comes back takes over again,
+# and one already covered by an own line is dropped. The microphone hears the room: with headphones, only you.
+
+OWN_UPLOAD_MAX = 512_000   # one audio piece from the page (half a second of Opus is about 2-4 KB)
+OWN_BUFFER_S = 180.0       # own lines kept aside while Muesli writes, to fill the gap when it stops
+OWN_HOLD_S = 60.0          # auto: the capture goes on this long after Muesli writes again (it may stop again)
+OWN_PAGE_S = 8.0           # capturing and no audio from the page on the Mac for this long: say it is not open
+OWN_READY_S = 90.0         # the transcription server must load its model within this
+OWN_ERRORS = 2             # Muesli read errors in a row that count as "Muesli stopped"
+OWN_CHECK_S = 600.0        # how often the server is checked (`--check`) while nothing captures
+OWN_LAGS = 50              # speech-to-line delays kept for /state
+PAGE_SETTINGS_FILE = "page-settings.json"
+QUESTION_WORD_RE = re.compile(r"[^\W\d_]+(?:[ '\-][^\W\d_]+){0,2}")
+
+
+def question_word_ok(value) -> bool:
+    return isinstance(value, str) and (value == "" or (len(value) <= 40 and bool(QUESTION_WORD_RE.fullmatch(value))))
+
+
+def load_page_settings() -> None:
+    """Gives back the own transcription mode and the question word set on the page's ⚙ (PAGE_SETTINGS_FILE), each
+    while its config value is the same as when it was set: a config changed since wins."""
+    try:
+        d = json.loads((Path(S.data_dir) / PAGE_SETTINGS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(d, dict):
+        return
+    cfg = d.get("config") if isinstance(d.get("config"), dict) else {}
+    if d.get("own_mode") in OWN_MODES and cfg.get("own_mode") == S.config_own_mode:
+        S.own_mode = d["own_mode"]
+    if question_word_ok(d.get("question_word")) and cfg.get("question_word") == S.config_question_word:
+        S.question_word = d["question_word"]
+
+
+def set_page_settings(own_mode: str | None = None, question_word: str | None = None) -> None:
+    """The page's ⚙: saved first (raises OSError when it could not be), then used."""
+    mode = S.own_mode if own_mode is None else own_mode
+    word = S.question_word if question_word is None else question_word
+    if CONTEXT_ON:   # code imported by the tests never writes the real data folder
+        Path(S.data_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
+        _write_private(Path(S.data_dir) / PAGE_SETTINGS_FILE, json.dumps(
+            {"saved": now(), "own_mode": mode, "question_word": word,
+             "config": {"own_mode": S.config_own_mode, "question_word": S.config_question_word}}, ensure_ascii=False))
+    if mode != S.own_mode:
+        print(f"{clock(now())} own transcription set on the page: {OWN_MODE_LABELS[mode]}", flush=True)
+    if word != S.question_word:
+        print(f"{clock(now())} question word set on the page: {word or 'off'}", flush=True)
+    S.own_mode, S.question_word = mode, word
+
+
+def _frame(kind: bytes, payload: bytes = b"") -> bytes:
+    return kind + struct.pack(">I", len(payload)) + payload
+
+
+class ParakeetEngine:
+    """One transcription server process (tools/asr/asr_server.py) for one capture, started with MEETING_COPILOT_ASR.
+    Audio goes in through a writer thread (an HTTP request never waits on ssh); its lines come back to on_text."""
+    name = "Parakeet"
+
+    def __init__(self, on_text, on_fail) -> None:
+        self.on_text, self.on_fail = on_text, on_fail
+        self.q: queue.Queue = queue.Queue()
+        self.starts: dict[int, float] = {}
+        self.n = 0
+        self.ready = False
+        self.stopping = False
+        self.err = ""
+        self.started = now()
+        self.p = subprocess.Popen(remote_command([], base=S.asr), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
+        for target in (self._write, self._read, self._read_err):
+            threading.Thread(target=target, daemon=True).start()
+
+    def new_stream(self, start: float) -> None:
+        self.n += 1
+        self.starts[self.n] = start
+        self.q.put(_frame(b"R"))
+
+    def feed(self, data: bytes) -> None:
+        self.q.put(_frame(b"A", data))
+
+    def stop(self) -> None:
+        self.stopping = True
+        self.q.put(_frame(b"Q"))
+        self.q.put(None)
+
+        def end():
+            try:
+                self.p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+        threading.Thread(target=end, daemon=True).start()
+
+    def due(self, t: float) -> str:
+        """Why this engine failed by now ("" = it is fine): it did not load its model within OWN_READY_S."""
+        if not self.ready and not self.stopping and t - self.started > OWN_READY_S:
+            return f"no answer in {OWN_READY_S:g} s"
+        return ""
+
+    def _write(self) -> None:
+        while True:
+            b = self.q.get()
+            if b is None:
+                break
+            try:
+                self.p.stdin.write(b)
+                self.p.stdin.flush()
+            except (OSError, ValueError):
+                break
+        try:
+            self.p.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def _read_err(self) -> None:
+        for raw in self.p.stderr:
+            line = raw.decode("utf-8", "replace").strip()
+            if line:
+                self.err = line[-200:]
+
+    def _read(self) -> None:
+        for raw in self.p.stdout:
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            if d.get("ready"):
+                self.ready = True
+                print(f"{clock(now())} own transcription: Parakeet ready (model loaded in {d.get('load_s')} s)", flush=True)
+            elif d.get("text"):
+                start = self.starts.get(int(d.get("stream") or 0))
+                if start is not None:
+                    self.on_text(str(d["text"]), start + float(d.get("t0") or 0), start + float(d.get("t1") or 0),
+                                 self.name)
+            elif d.get("error"):
+                self.err = str(d["error"])[:200]
+                print(f"{clock(now())} own transcription: Parakeet: {self.err}", flush=True)
+        self.p.wait()
+        if not self.stopping:
+            self.on_fail(self, self.err or f"the server process ended ({self.p.returncode})")
+
+
+class WebSocket:
+    """The least of a WebSocket client (RFC 6455) for Deepgram, with the standard library only."""
+    GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, url: str, headers: dict, timeout: float = 10.0) -> None:
+        u = urlsplit(url)
+        secure = u.scheme == "wss"
+        host, port = u.hostname or "", u.port or (443 if secure else 80)
+        sock = socket.create_connection((host, port), timeout=timeout)
+        if secure:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = (u.path or "/") + ("?" + u.query if u.query else "")
+        lines = [f"GET {path} HTTP/1.1", f"Host: {host}" + ("" if u.port is None else f":{port}"),
+                 "Upgrade: websocket", "Connection: Upgrade", f"Sec-WebSocket-Key: {key}",
+                 "Sec-WebSocket-Version: 13"] + [f"{k}: {v}" for k, v in headers.items()]
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("connection closed during the handshake")
+            head += chunk
+            if len(head) > 65536:
+                raise OSError("handshake too long")
+        head, self.extra = head.split(b"\r\n\r\n", 1)
+        status = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if " 101 " not in status + " ":
+            sock.close()
+            raise OSError(f"refused: {status[:80]}")
+        want = base64.b64encode(hashlib.sha1((key + self.GUID).encode()).digest()).decode()
+        if want.encode() not in head:
+            sock.close()
+            raise OSError("bad handshake answer")
+        sock.settimeout(None)
+        self.sock = sock
+        self.lock = threading.Lock()
+
+    def _recv_exact(self, n: int) -> bytes:
+        out = b""
+        if self.extra:
+            out, self.extra = self.extra[:n], self.extra[n:]
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise OSError("connection closed")
+            out += chunk
+        return out
+
+    def send(self, data: bytes, opcode: int = 2) -> None:
+        n = len(data)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        masked = (int.from_bytes(data, "big") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")).to_bytes(n, "big") \
+            if n else b""
+        with self.lock:
+            self.sock.sendall(head + mask + masked)
+
+    def recv(self) -> tuple[int, bytes]:
+        """The next message: (1, text) or (2, bytes); (8, b"") when the server closed."""
+        parts, first_op = [], 0
+        while True:
+            b1, b2 = self._recv_exact(2)
+            op, n = b1 & 0x0F, b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._recv_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if b2 & 0x80 else b""
+            data = self._recv_exact(n) if n else b""
+            if mask:
+                data = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+            if op == 8:
+                return 8, b""
+            if op == 9:
+                self.send(data, 10)
+                continue
+            if op == 10:
+                continue
+            if op:
+                first_op = op
+            parts.append(data)
+            if b1 & 0x80:
+                return first_op, b"".join(parts)
+
+    def close(self) -> None:
+        try:
+            self.send(b"", 8)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class DeepgramEngine:
+    """The reserve: Deepgram's live transcription (one WebSocket per recording, as each starts with its own WebM
+    header). Used when the transcription server fails (or none is set) and a key is there (deepgram_key)."""
+    name = "Deepgram"
+
+    def __init__(self, key: str, on_text, on_fail) -> None:
+        self.key, self.on_text, self.on_fail = key, on_text, on_fail
+        self.q: queue.Queue = queue.Queue()
+        self.ready = True
+        self.stopping = False
+        self.ws: WebSocket | None = None
+        threading.Thread(target=self._write, daemon=True).start()
+
+    def url(self) -> str:
+        sep = "&" if "?" in S.deepgram_url else "?"
+        q = urlencode({"model": "nova-3", "language": S.deepgram_language, "smart_format": "true",
+                                    "punctuate": "true", "endpointing": "300"})
+        return S.deepgram_url + sep + q
+
+    def new_stream(self, start: float) -> None:
+        self.q.put(("new", start))
+
+    def feed(self, data: bytes) -> None:
+        self.q.put(("audio", data))
+
+    def stop(self) -> None:
+        self.stopping = True
+        self.q.put(None)
+
+    def due(self, t: float) -> str:
+        return ""
+
+    def _close(self) -> None:
+        ws, self.ws = self.ws, None
+        if ws is not None:
+            try:
+                ws.send(b'{"type": "CloseStream"}', 1)
+            except OSError:
+                pass
+            threading.Timer(3.0, ws.close).start()   # its last results still come in meanwhile
+
+    def _write(self) -> None:
+        while True:
+            try:
+                item = self.q.get(timeout=5)
+            except queue.Empty:
+                item = ("keep",)
+            if item is None:
+                self._close()
+                return
+            try:
+                if item[0] == "new":
+                    self._close()
+                    self.ws = WebSocket(self.url(), {"Authorization": "Token " + self.key})
+                    threading.Thread(target=self._read, args=(self.ws, item[1]), daemon=True).start()
+                elif item[0] == "audio" and self.ws is not None:
+                    self.ws.send(item[1], 2)
+                elif item[0] == "keep" and self.ws is not None:
+                    self.ws.send(b'{"type": "KeepAlive"}', 1)
+            except OSError as ex:
+                self._close()
+                if not self.stopping:
+                    self.stopping = True
+                    self.on_fail(self, f"Deepgram: {ex}")
+                return
+
+    def _read(self, ws: WebSocket, start: float) -> None:
+        while True:
+            try:
+                op, data = ws.recv()
+            except OSError:
+                return
+            if op == 8:
+                return
+            if op != 1:
+                continue
+            try:
+                d = json.loads(data)
+                alt = (d.get("channel") or {}).get("alternatives") or [{}]
+                text = str(alt[0].get("transcript") or "").strip()
+                if d.get("type") == "Results" and d.get("is_final", True) and text:
+                    t0 = start + float(d.get("start") or 0)
+                    self.on_text(text, t0, t0 + float(d.get("duration") or 0), self.name)
+            except (ValueError, AttributeError, TypeError, IndexError):
+                continue
+
+
+def own_engines() -> list[str]:
+    """The engines the own transcription can use, in order: Parakeet (MEETING_COPILOT_ASR), Deepgram (a key)."""
+    out = ["Parakeet"] if S.asr else []
+    if deepgram_key():
+        out.append("Deepgram")
+    return out
+
+
+def _ago(seconds: float) -> str:
+    s = max(0, int(seconds))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+class OwnTranscription:
+    """Decides when the own transcription runs and which lines go into the list (see the top of this part)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.engine = None
+        self.engine_failed: list[str] = []   # engines that failed in this capture
+        self.engine_err = ""
+        self.check: tuple[bool | None, str, float] = (None, "", -1e9)   # (ok, why, when) of the last server check
+        self.checking = False
+        self.lags: list[float] = []
+        self.reset(None)
+
+    def reset(self, mid) -> None:
+        self.meeting = mid
+        self.muesli_at = now()      # when Muesli last wrote a line (the meeting start counts)
+        self.muesli_spoken = 0.0    # when the newest Muesli line was said
+        self.errors = 0             # Muesli read errors in a row
+        self.active = False         # own lines go into the list
+        self.active_since = 0.0
+        self.covered = 0.0          # when the newest own line in the list was said
+        self.standby: list[dict] = []
+        self.capture = False
+        self.capture_since = 0.0
+        self.hold_until = 0.0
+        self.stream: str | None = None
+        self.seq = -1
+        self.page_at = 0.0
+        self.page_err = ""
+        self.restart = False
+        self.n_lines = 0
+
+    # -- Muesli
+    def read_ok(self) -> None:
+        with self.lock:
+            self.errors = 0
+
+    def read_failed(self, why: str) -> None:
+        with self.lock:
+            self.errors += 1
+
+    def muesli_lines(self, lines: list[dict], t: float) -> list[dict]:
+        """Muesli wrote: it takes over again. A line said before the newest own line in the list is dropped."""
+        with self.lock:
+            self.muesli_at, self.errors = t, 0
+            keep = [f for f in lines if not (self.covered and f.get("spoken_at") and f["spoken_at"] <= self.covered + 0.5)]
+            for f in lines:
+                if f.get("spoken_at"):
+                    self.muesli_spoken = max(self.muesli_spoken, f["spoken_at"])
+            if self.active:
+                self.active = False
+                self.hold_until = t + OWN_HOLD_S
+                print(f"{clock(t)} own transcription: Muesli writes again, back to its lines"
+                      + (f" ({len(lines) - len(keep)} already covered left out)" if len(keep) < len(lines) else ""),
+                      flush=True)
+        return keep
+
+    def stalled(self, t: float) -> bool:
+        return self.errors >= OWN_ERRORS or t - self.muesli_at >= S.asr_stall_s
+
+    # -- lines from an engine
+    def on_text(self, text: str, t0: float, t1: float, engine: str) -> None:
+        t = now()
+        start = parse_iso((E.meeting or {}).get("start"))
+        base = start.timestamp() if start else t0
+        line = {"id": 0, "who": "You", "text": text, "start": round(t0 - base, 2), "end": round(t1 - base, 2),
+                "label": "", "src": "own", "engine": engine, "spoken_at": t1, "seen_at": t}
+        with self.lock:
+            if not self.capture:
+                return
+            self.lags = (self.lags + [round(t - t1, 2)])[-OWN_LAGS:]
+            if self.active:
+                self.covered = max(self.covered, t1)
+                self.n_lines += 1
+                go = True
+            else:
+                self.standby = [f for f in self.standby if t - f["seen_at"] <= OWN_BUFFER_S] + [line]
+                go = False
+        if go:
+            add_lines([line], t)
+
+    def on_fail(self, engine, why: str) -> None:
+        with self.lock:
+            if engine is not self.engine:
+                return
+            self.engine_failed.append(engine.name)
+            self.engine_err = f"{engine.name}: {why}"
+            self.engine = None
+        print(f"{clock(now())} own transcription: {engine.name} failed ({why})", flush=True)
+        self._start_engine()
+
+    def _start_engine(self) -> None:
+        """Starts the first engine that has not failed in this capture; the page starts a new recording for it."""
+        with self.lock:
+            if not self.capture or self.engine is not None:
+                return
+            left = [e for e in own_engines() if e not in self.engine_failed]
+            if not left:
+                return
+            name = left[0]
+            self.restart = self.stream is not None   # its first audio must carry a WebM header
+            self.stream = None
+        try:
+            eng = ParakeetEngine(self.on_text, self.on_fail) if name == "Parakeet" \
+                else DeepgramEngine(deepgram_key(), self.on_text, self.on_fail)
+        except OSError as ex:
+            with self.lock:
+                self.engine_failed.append(name)
+                self.engine_err = f"{name}: {ex}"
+            print(f"{clock(now())} own transcription: {name} could not start ({ex})", flush=True)
+            return self._start_engine()
+        with self.lock:
+            if not self.capture or self.engine is not None:
+                eng.stop()
+                return
+            self.engine = eng
+        print(f"{clock(now())} own transcription: {name} started", flush=True)
+
+    def _stop_engine(self) -> None:
+        with self.lock:
+            eng, self.engine = self.engine, None
+            self.stream = None
+        if eng is not None:
+            eng.stop()
+
+    # -- audio from the page on the Mac
+    def audio(self, stream: str, seq: int, start_ms: float, data: bytes) -> tuple[int, str]:
+        """One piece of the page's recording. 409 "restart": the page starts a new recording (a piece was lost,
+        or a new engine needs a fresh header); 409 "off": it stops recording."""
+        t = now()
+        with self.lock:
+            mid = (E.meeting or {}).get("id")
+            if not self.capture or mid is None or mid != self.meeting:
+                return 409, "off"
+            if self.stream is not None and stream != self.stream and t - self.page_at < 5:
+                return 409, "busy"   # another page on the Mac records already
+            if self.restart:
+                self.restart, self.stream = False, None
+                return 409, "restart"
+            eng = self.engine
+            if eng is None:
+                self.page_at = t
+                return 409, "restart" if seq else "wait"
+            if stream != self.stream:
+                if seq != 0:
+                    return 409, "restart"
+                self.stream, self.seq = stream, -1
+                eng.new_stream(start_ms / 1000.0 if start_ms > 0 else t)
+            if seq != self.seq + 1:
+                self.stream = None
+                return 409, "restart"
+            self.seq, self.page_at, self.page_err = seq, t, ""
+        eng.feed(data)
+        return 200, "ok"
+
+    def page_error(self, err: str) -> None:
+        with self.lock:
+            if self.capture:
+                self.page_err, self.page_at = err, now()
+
+    # -- the decision, about once a second
+    def tick(self, t: float) -> None:
+        mid = (E.meeting or {}).get("id")
+        changed = False
+        with self.lock:
+            if mid != self.meeting:
+                capturing = self.capture
+                self.capture = False
+            else:
+                capturing = None
+        if capturing is not None:
+            self._stop_engine()
+            with self.lock:
+                self.reset(mid)
+            changed = True
+        mode = S.own_mode if own_engines() else "off"
+        with self.lock:
+            stalled = mid is not None and mode != "off" and self.stalled(t)
+            if stalled and not self.active:
+                self.active, self.active_since = True, t
+                since = max(self.muesli_spoken, self.covered, self.muesli_at - 5)
+                fill = [f for f in self.standby if f["spoken_at"] > since]
+                self.standby = []
+                if fill:
+                    self.covered = max(f["spoken_at"] for f in fill)
+                    self.n_lines += len(fill)
+                why = "Muesli cannot be read" if self.errors >= OWN_ERRORS else \
+                    f"no Muesli line for {_ago(t - self.muesli_at)}"
+                print(f"{clock(t)} own transcription: {why}, own lines take over"
+                      + (f" ({len(fill)} kept aside fill the gap)" if fill else ""), flush=True)
+                changed = True
+            else:
+                fill = []
+            if not stalled and self.active:
+                self.active = False
+                changed = True
+            want = mid is not None and mode != "off" and (mode == "always" or self.active or t < self.hold_until)
+            if want and self.capture and t - self.capture_since > S.mic_max_s:
+                want = False
+            start = want and not self.capture
+            stop = self.capture and not want
+            if start:
+                self.capture, self.capture_since, self.engine_failed, self.engine_err = True, t, [], ""
+                self.page_at, self.page_err = t, ""
+                self.lags = []
+            if stop:
+                self.capture = False
+                self.standby = []
+        if fill:
+            add_lines(fill, t)
+        if start:
+            print(f"{clock(t)} own transcription: capture on ({OWN_MODE_LABELS[mode]})", flush=True)
+            self._start_engine()
+            changed = True
+        if stop:
+            self._stop_engine()
+            print(f"{clock(t)} own transcription: capture off", flush=True)
+            changed = True
+        with self.lock:
+            eng = self.engine
+        why = eng.due(t) if eng is not None else ""
+        if why:
+            self.on_fail(eng, why)
+        if not self.capture and mode != "off" and S.asr and t - self.check[2] >= OWN_CHECK_S and not self.checking:
+            self.checking = True
+            threading.Thread(target=self.run_check, daemon=True).start()
+        if changed:
+            CHANGES.bump()
+
+    def run_check(self) -> None:
+        """Is the transcription server there (`--check`: model files and ffmpeg, the model is not loaded)?"""
+        try:
+            p = subprocess.run(remote_command(["--check"], base=S.asr), capture_output=True, text=True, timeout=30)
+            ok = p.returncode == 0 and '"ok": true' in p.stdout
+            why = "" if ok else (p.stdout.strip() or p.stderr.strip() or f"exit {p.returncode}")[-160:]
+        except (OSError, subprocess.SubprocessError) as ex:
+            ok, why = False, str(ex)[:160]
+        with self.lock:
+            changed = self.check[0] != ok
+            self.check = (ok, why, now())
+            self.checking = False
+        if changed:
+            print(f"{clock(now())} own transcription: server check {'ok' if ok else 'failed: ' + why}", flush=True)
+            CHANGES.bump()
+
+    def public(self) -> dict:
+        t = now()
+        engines = own_engines()
+        mode = S.own_mode
+        with self.lock:
+            eng = self.engine
+            live = E.meeting is not None
+            if not engines:
+                status = "Not set up: no transcription server (MEETING_COPILOT_ASR) and no Deepgram key"
+            elif mode == "off":
+                status = "Off"
+            elif not live:
+                status = "Waiting for a Muesli meeting"
+            else:
+                if self.errors >= OWN_ERRORS:
+                    muesli = "Muesli cannot be read"
+                elif t - self.muesli_at >= S.asr_stall_s:
+                    muesli = f"Muesli silent for {_ago(t - self.muesli_at)}"
+                else:
+                    muesli = "Muesli is writing"
+                if not self.capture:
+                    ok = self.check[0]
+                    own = "backup ready" if ok or (ok is None and not S.asr) else \
+                        "backup server not answering" if ok is False and "Deepgram" not in engines else \
+                        "backup: Deepgram (server not answering)" if ok is False else "backup on standby"
+                elif eng is None:
+                    own = "own transcription failed: " + (self.engine_err or "no engine left")
+                elif not eng.ready:
+                    own = f"starting {eng.name}…"
+                elif self.page_err:
+                    own = {"denied": "the microphone is blocked for the page on the Mac",
+                           }.get(self.page_err, "the microphone could not be opened on the Mac")
+                elif t - self.page_at > OWN_PAGE_S:
+                    own = "open this page in Chrome on the Mac (it records the Mac's microphone)"
+                elif self.active:
+                    own = f"own transcription writing ({eng.name})"
+                else:
+                    own = f"own transcription listening ({eng.name}), used if Muesli stops"
+                status = f"{muesli} · {own}"
+            lags = sorted(self.lags)
+            return {
+                "mode": mode, "modes": [{"value": m, "label": OWN_MODE_LABELS[m]} for m in OWN_MODES],
+                "engines": engines, "capture": self.capture and live, "active": self.active,
+                "engine": eng.name if eng is not None else "", "status": status, "lines": self.n_lines,
+                "lag": {"last": self.lags[-1], "median": lags[len(lags) // 2], "n": len(lags)} if lags else None,
+                "question_word": S.question_word, "question_word_default": S.config_question_word,
+            }
+
+
+OWN = OwnTranscription()
+
+
+def own_loop() -> None:
+    while True:
+        try:
+            OWN.tick(now())
+        except Exception as ex:   # never stop the loop
+            error(f"own transcription: {ex}")
+        time.sleep(1.0)
+
+
 def screen_loop() -> None:
     w = ScreenWatcher()
     while True:
@@ -5375,22 +6087,35 @@ def wait_muesli(db: Path, sig: tuple, timeout: float) -> None:
 
 
 def read_new_lines(con: sqlite3.Connection, meeting_id: int) -> None:
-    lines = new_lines(con, meeting_id, E.last_id)
+    lines = new_lines(con, meeting_id, E.muesli_last)
     if lines:
         t = now()
         for f in lines:
             f["seen_at"] = t   # when the copilot got it: the start of "event to answer"
             f["spoken_at"] = spoken_at(f, t)   # when it was said (None: not known from Muesli's label)
         with E.lock:
-            first = E.last_id == 0
-            E.lines.extend(lines)
-            E.last_id = lines[-1]["id"]
-            E.metrics = compute_metrics(E.lines)
-        CHANGES.bump()
-        try:
-            voice_lines(lines, first, t)
-        except Exception as ex:   # a spoken question never stops the reading of the transcript
-            error(f"spoken question: {ex}")
+            E.muesli_last = lines[-1]["id"]
+        add_lines(OWN.muesli_lines(lines, t), t)
+
+
+def add_lines(lines: list[dict], t: float) -> None:
+    """New transcript lines (Muesli's, or the own transcription's) go into the one list the AI reads. Each gets the
+    next line id: Muesli's own id while only Muesli writes (its ids only grow), the next number after the last
+    line when the own transcription wrote in between."""
+    if not lines:
+        return
+    with E.lock:
+        first = E.last_id == 0
+        for f in lines:
+            f["id"] = max(E.last_id + 1, int(f.get("id") or 0))
+            E.last_id = f["id"]
+        E.lines.extend(lines)
+        E.metrics = compute_metrics(E.lines)
+    CHANGES.bump()
+    try:
+        voice_lines(lines, first, t)
+    except Exception as ex:   # a spoken question never stops the reading of the transcript
+        error(f"spoken question: {ex}")
 
 
 def assist_due(t: float) -> bool:
@@ -5482,8 +6207,10 @@ def loop(db: Path) -> None:
                 con.close()
             clear_read_errors()
             read_ok = True
+            OWN.read_ok()
         except Exception as ex:  # database busy, WAL, full disk, etc.: try again next time
             error(f"{READ_ERROR}{ex}")
+            OWN.read_failed(str(ex))
 
         if E.meeting:
             w = check_warnings(E.metrics)
@@ -6356,6 +7083,22 @@ class Page(BaseHTTPRequestHandler):
             look_log_same(t)
         self._json(200, {"ok": True, "kept": bool(kept)})
 
+    def _own_audio(self, raw: bytes, declared: int) -> None:
+        """POST /own/audio?stream=<id>&seq=<n>&start=<ms>: a piece of the page's recording for the own
+        transcription (see OwnTranscription.audio)."""
+        if declared > OWN_UPLOAD_MAX or len(raw) != declared:
+            return self._send(413, b"too big", "text/plain")
+        q = dict(parse_qsl(urlsplit(self.path).query))
+        stream = q.get("stream", "")
+        try:
+            seq, start = int(q.get("seq", "")), float(q.get("start", "0"))
+        except ValueError:
+            return self._send(400, b"seq", "text/plain")
+        if not re.fullmatch(r"[A-Za-z0-9]{1,32}", stream) or seq < 0:
+            return self._send(400, b"stream", "text/plain")
+        code, msg = OWN.audio(stream, seq, start, raw)
+        self._send(code, msg.encode(), "text/plain")
+
     def do_POST(self):
         # The body is read before any answer, refusals included: closing a connection with unread
         # bytes resets it, and the client may never see the 403/401.
@@ -6367,14 +7110,15 @@ class Page(BaseHTTPRequestHandler):
             n = 0
         path, given, _ = self._route()
         upload = path in ("/camera/frame", "/look/frame")
+        audio = path == "/own/audio"
         client_ok = self._client_ok()
         # no CORS headers: another site can neither read this nor send JSON here
-        want_type = "image/" if upload else "application/json"
+        want_type = "image/" if upload else "audio/" if audio else "application/json"
         page_ok = client_ok and self._host_ok() and self._origin_ok() \
             and self.headers.get("Content-Type", "").startswith(want_type)
         open_path = path in ("/login", "/login/code")
         authed = page_ok and not open_path and (self._token_ok(given) if given is not None else self._authed())
-        cap = CAMERA_UPLOAD_MAX if upload and authed else 100_000
+        cap = CAMERA_UPLOAD_MAX if upload and authed else OWN_UPLOAD_MAX if audio and authed else 100_000
         if n > cap:
             self.close_connection = True
         raw = self.rfile.read(min(n, cap)) if n else b""
@@ -6395,6 +7139,8 @@ class Page(BaseHTTPRequestHandler):
             return self._deny()
         if upload:
             return self._camera_frame(raw, n) if path == "/camera/frame" else self._look_frame(raw, n)
+        if audio:
+            return self._own_audio(raw, n)
         try:
             body = json.loads(raw or b"{}")
         except ValueError:   # bad JSON, or bytes that are not UTF-8/16/32 (UnicodeDecodeError)
@@ -6441,6 +7187,28 @@ class Page(BaseHTTPRequestHandler):
             threading.Thread(target=SESSION.relanguage, args=(f"AI model switched on the page: {seen} -> {new}",),
                              daemon=True).start()
             return self._json(200, {"ok": True, "model": new, "next": next_model()})
+        if path == "/own":
+            # {"error": "denied" | "error"}: the page on the Mac could not open the microphone for the capture
+            err = body.get("error")
+            OWN.page_error(err if err in ("denied", "error") else "error")
+            CHANGES.bump()
+            return self._json(200, {"ok": True})
+        if path == "/settings":
+            # the ⚙: {"own_mode": "off"|"always"|"auto"} and/or {"question_word": "..." ("" = spoken questions off)}
+            mode, word = body.get("own_mode"), body.get("question_word")
+            if mode is not None and mode not in OWN_MODES:
+                return self._send(400, b"unknown mode", "text/plain")
+            if word is not None:
+                word = str(word).strip() if isinstance(word, str) else word
+                if not question_word_ok(word):
+                    return self._send(400, b"the question word: up to 3 words, letters only", "text/plain")
+            try:
+                set_page_settings(mode, word)
+            except OSError as ex:
+                error(f"saving the settings: {ex}")
+                return self._json(500, {"error": "could not save the settings on the Mac"})
+            CHANGES.bump()
+            return self._json(200, {"ok": True, "own_mode": S.own_mode, "question_word": S.question_word})
         if path == "/pair":
             code, left, _ = PAIR.get_or_create()   # someone logged in (or the Mac's `meeting-copilot code`)
             return self._json(200, {"code": code, "expires_in": left})
@@ -7040,6 +7808,7 @@ def main(argv=None) -> None:
     load_context()
     CONTEXT_ON = True
     load_language()   # may remove a file the config has overridden
+    load_page_settings()
     if not S.db.exists():
         raise SystemExit(f"Muesli database not found: {S.db}\n"
                          "Install and run Muesli, or point MEETING_COPILOT_DB / --db at its muesli.db.")
@@ -7073,6 +7842,10 @@ def main(argv=None) -> None:
               flush=True)
     if S.mic:
         threading.Thread(target=mic_loop, daemon=True).start()
+    threading.Thread(target=own_loop, daemon=True).start()
+    engines = own_engines()
+    print(f"own transcription: {OWN_MODE_LABELS[S.own_mode] if engines else 'not set up'}"
+          + (f" ({' then '.join(engines)})" if engines else ""), flush=True)
     if S.screen:
         threading.Thread(target=screen_loop, daemon=True).start()
         print(f"screen capture available ({S.screen_mode}, every {S.screen_s:g} s once you turn it on for a "

@@ -518,7 +518,7 @@ typed in the **Ask** box (the question field is always on the page; with Look of
 "Pergunta: how much is the window cleaning contract per month?". The answer goes to the top of the **Ask**
 list, tagged *answer*, with your question above it.
 
-- **The word** is `MEETING_COPILOT_QUESTION_WORD`. Not set: `pergunta` (Portuguese for "question"). Any word or phrase works,
+- **The word** is `MEETING_COPILOT_QUESTION_WORD` (or the ⚙ on the page, which wins). Not set: `pergunta` (Portuguese for "question"). Any word or phrase works,
   for example `question` or `hey copilot`. Set it to nothing
   (`MEETING_COPILOT_QUESTION_WORD=`) or `off` to turn spoken questions off. Case and accents do not matter,
   and a mark after the word is fine ("Pergunta:", "pergunta,", "Pergunta - ..."). A longer word ("perguntas")
@@ -545,6 +545,64 @@ list, tagged *answer*, with your question above it.
   A cut question adds up to 4 s of waiting for its second line. The log says
   how long each one took after it was said (`ask: spoken question answered 2.4 s after it was said`; the question
   itself is not logged).
+
+## Own transcription (when Muesli stops)
+
+Muesli sometimes stops writing in the middle of a meeting (a `disk I/O error`, a stuck transcriber). The copilot
+can then transcribe the Mac's microphone itself, so the AI never goes without text. The **⚙** on the page sets it:
+
+- **Own transcription:** *Only if Muesli stops* (the default), *Always*, or *Off*. `MEETING_COPILOT_OWN_TRANSCRIPTION`
+  (`auto`, `always`, `off`) is the default; the ⚙ choice is saved on the Mac and wins until that config line changes.
+  The ⚙ also shows what is going on: `Muesli is writing · backup ready`, `Muesli silent for 0:31 · own
+  transcription writing (Parakeet)`, `open this page in Chrome on the Mac`, and so on, with the delay from
+  speech to text.
+- **Question word:** the word of [Spoken questions](#spoken-questions). `MEETING_COPILOT_QUESTION_WORD` is the
+  default; the ⚙ value is saved and wins in the same way (empty = spoken questions off).
+
+How it works:
+
+- **When.** During a live meeting, Muesli counts as stopped after `ASR_STALL_S` (25 s) with no new line, or after
+  2 failed reads of its database in a row. Then the copilot page **on this Mac** (Chrome) records the microphone
+  (`MediaRecorder`, Opus, half-second pieces) and sends it to the transcription server; each piece of speech
+  becomes a line, `You (own)` in the page's last lines, `"src": "own"` in `/state` and the saved session. When
+  Muesli writes again its lines take over (one Muesli line that was already covered by an own line is left
+  out), and the recording goes on for one more minute in case Muesli stops again. With *Always* the recording
+  runs for the whole meeting: its lines are kept aside while Muesli writes (3 min) and fill the gap the moment
+  Muesli stops, so no stretch is missing. One source at a time: the AI never gets the same speech twice.
+- **It hears the room, not the call.** It is the Mac's microphone: with headphones, only your voice; on the
+  speakers, also the other side, as far as the microphone picks it up. The other people of a Zoom/Meet call
+  are not captured from the app's audio.
+- **The page must be open in Chrome on the Mac.** The first time Chrome asks for the microphone ("Allow while
+  visiting the site"). A phone page shows the status but never records.
+- **The engine.** `MEETING_COPILOT_ASR` is the command that starts the transcription server, for example
+  `ssh myserver docker exec -i copilot-asr python3 /app/asr_server.py` (the same ssh connection sharing as
+  `REMOTE`; nothing listens on a port). `tools/asr/` has its container: Parakeet TDT 0.6B v3 (int8, 25
+  languages, Portuguese and English included) on the CPU through sherpa-onnx. The model is loaded only while a
+  recording runs (about 1 GB, 4 s to load), never between meetings. The audio is cut into pieces of about 3 s at
+  quiet moments (shorter pieces lose accuracy: 23% word errors at 2 s against 11% at 3 s in our test; one long
+  piece runs the model out of memory), and silence is not sent to the model. On a 4-CPU server with no GPU a
+  3 s piece took 0.2-0.35 s.
+- **The reserve: Deepgram** (Nova-3, live, about US$0.006 per minute of audio, while it runs only). Used when the
+  server fails or does not answer, and only with a key: `MEETING_COPILOT_DEEPGRAM_KEY` in the copilot's
+  environment, or a file named by `MEETING_COPILOT_DEEPGRAM_KEY_FILE` (first line, `chmod 600`). The key is read
+  when it is used and never written to a log, `/state` or a command line. `MEETING_COPILOT_DEEPGRAM_LANGUAGE`:
+  `multi` (default, Portuguese/English/Spanish... mixed) or a code like `pt-BR`. From 1Password, without the key on
+  a command line or the screen: `(umask 077; op item get "<item>" --vault <vault> --fields credential --reveal >
+  ~/.config/meeting-copilot/deepgram.key)` (the key goes from `op` straight into the file), or start the copilot
+  under `op run --env-file` with `MEETING_COPILOT_DEEPGRAM_KEY=op://<vault>/<item>/credential` in that file
+  (`op://` references cannot hold parentheses in the item name: rename it or use its id). No server and no key: own
+  transcription is not set up and the ⚙ says so.
+
+```
+MEETING_COPILOT_ASR=ssh myserver docker exec -i copilot-asr python3 /app/asr_server.py
+MEETING_COPILOT_DEEPGRAM_KEY_FILE=~/.config/meeting-copilot/deepgram.key
+```
+
+On the server: copy `tools/asr/` (for example to `/opt/copilot-asr`) and run `docker compose up -d --build` (the
+image is about 1.6 GB with the model). It has no network, a 1.6 GB memory cap (`MEM_LIMIT`) and 3 CPUs
+(`CPUS`). `docker exec -i copilot-asr python3 /app/asr_server.py --check` says whether the model and ffmpeg are
+there (the copilot runs it every 10 min while nothing records, for `backup ready`); `--file x.wav` transcribes a
+file in the same pieces.
 
 ## Open microphone
 
@@ -671,6 +729,7 @@ With neither search folders nor MCP, the "Relevant facts" panel says fact search
 
 - The Muesli database is opened read-only and never written.
 - The transcript of the last 3 minutes, your goals and the items already shown are sent to Claude through `claude -p` (on the kept-open process: once, then only the new lines each round). With screen sharing or the phone camera turned on for a meeting, the newest frames go too (see "Screen and camera"). In Look mode, after you tap **Look**, the newest camera frames and the questions you type go to Claude (see "Look mode"). With a TypeSafe key set, the newest Look frame also goes to TypeSafe (Jev) for the gate, and in the fast fact search (`MEETING_COPILOT_FACT_MODE=fast`) the transcript of the last 3 minutes, the candidate search words and the lines found in your notes (with their file names) go to TypeSafe. Nothing else leaves the machine.
+- With own transcription set up, while it records (only when Muesli stops, by default) the Mac's microphone audio goes over ssh to the `MEETING_COPILOT_ASR` machine, or to Deepgram when that fails and a Deepgram key is set (see [Own transcription](#own-transcription-when-muesli-stops)).
 - With `MEETING_COPILOT_REMOTE`, that same AI input goes over ssh to the machine you name, and the fact search reads that machine's copy of your search folders (see [Run the AI on a server](#run-the-ai-on-a-server)).
 - Sessions (full transcript plus suggestions) are saved as JSON files readable only by your user. A meeting saved again (the copilot restarted, or the meeting stopped and recorded again) gets a new file with `-2`, `-3`, and so on, so nothing earlier is overwritten.
 - The fact search may read files only inside the search folders: Read, Grep and Glob are allowed with a path rule for each folder, so a request in the meeting to open any other file is refused. The AI runs in an empty folder of its own and loads no Claude Code settings files, so no hook planted in a search folder runs with it.

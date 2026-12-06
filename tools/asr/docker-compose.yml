@@ -1,0 +1,21 @@
+# meeting-copilot's own transcription on a server. See "Own transcription" in the README.
+# Put this folder on the server (for example /opt/copilot-asr), then: docker compose up -d --build
+services:
+  copilot-asr:
+    build: .
+    image: copilot-asr:local
+    container_name: copilot-asr
+    restart: unless-stopped
+    init: true                  # reaps the processes that docker exec leaves behind
+    network_mode: none          # it never needs the network: audio in and text out go through docker exec
+    environment:
+      ASR_THREADS: ${ASR_THREADS:-3}
+    # The model takes about 0.9-1 GB while a capture runs, nothing between captures. A hard cap, no swap:
+    # a runaway is stopped, not slowed down, and the copilot falls back (Deepgram, when it has a key).
+    mem_limit: ${MEM_LIMIT:-1600m}
+    memswap_limit: ${MEM_LIMIT:-1600m}
+    cpus: ${CPUS:-3}
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options: { max-size: "2m", max-file: "2" }

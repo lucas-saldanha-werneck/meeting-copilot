@@ -20,6 +20,7 @@ import shlex
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -5911,6 +5912,40 @@ class Live(unittest.TestCase):
     def speak(self):
         fake_meeting.speak(copilot.Path(self.db), 0)
 
+    @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
+    def test_own_transcription_through_the_page(self):
+        """0.28.0: Muesli stops -> the page is asked to record, its audio goes to the server (fake), the lines
+        join the list marked "own"; the ⚙ settings are saved."""
+        asr = shlex.join([PY, os.path.join(ROOT, "tests", "fake_asr.py")])
+        self.start(MEETING_COPILOT_ASR=asr, MEETING_COPILOT_ASR_STALL_S="1", MEETING_COPILOT_CONFIRM_AI="1")
+        self.speak()
+        st = wait_for(lambda: (lambda s: s if s and s["own"]["capture"] and s["own"]["engine"] else None)(self.state()), 15)
+        self.assertTrue(st, self.log())
+        self.assertEqual(st["own"]["mode"], "auto")
+        origin = {"Origin": f"http://127.0.0.1:{self.port}"}
+        audio = dict(origin, **{"Content-Type": "audio/webm"})
+        start = int(time.time() * 1000)
+        self.assertEqual(self.request(f"/own/audio?stream=abc&seq=0&start={start}", b"webm", audio, auth=False)[0], 401)
+        self.assertEqual(self.request(f"/own/audio?stream=abc&seq=0&start={start}", b"webm",
+                                      dict(origin, **{"Content-Type": "application/json"}))[0], 403)
+        self.assertEqual(self.request(f"/own/audio?stream=a-b&seq=0&start={start}", b"webm", audio)[0], 400)
+        code = wait_for(lambda: self.request(f"/own/audio?stream=abc&seq=0&start={start}", b"webm", audio)[0] == 200, 10)
+        self.assertTrue(code, self.log())
+        st = wait_for(lambda: (lambda s: s if s and any(f.get("src") == "own" for f in s["lines"]) else None)(self.state()), 10)
+        self.assertTrue(st, self.log())
+        own = [f for f in st["lines"] if f.get("src") == "own"]
+        self.assertEqual(own[0]["text"], "own line 1")
+        self.assertIn("own transcription writing (Parakeet)", st["own"]["status"])
+        self.assertEqual(self.post("/settings", {"question_word": "1x"}), 400)
+        self.assertEqual(self.post("/settings", {"own_mode": "sometimes"}), 400)
+        self.assertEqual(self.post("/settings", {"own_mode": "off", "question_word": "Question"}), 200)
+        st = wait_for(lambda: (lambda s: s if s and not s["own"]["capture"] else None)(self.state()), 10)
+        self.assertTrue(st, self.log())
+        self.assertEqual((st["own"]["mode"], st["own"]["question_word"]), ("off", "Question"))
+        self.assertEqual(self.request(f"/own/audio?stream=abc&seq=1&start={start}", b"webm", audio)[0], 409)
+        with open(os.path.join(self.t, "data", "meeting-copilot", "page-settings.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["own_mode"], "off")
+
     # -------------------------------------------------------------- with the fake claude
 
     @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
@@ -7691,6 +7726,336 @@ class SpokenQuestion(unittest.TestCase):
                 copilot.E.last_id = 0
                 copilot.read_new_lines(con, 1)
         self.assertEqual(copilot.E.last_id, 1)
+
+
+class FakeEngine:
+    """Stands in for ParakeetEngine/DeepgramEngine in the in-process tests."""
+    made = []
+
+    def __init__(self, *a):
+        self.on_text, self.on_fail = a[-2], a[-1]
+        self.name = "Deepgram" if len(a) == 3 else "Parakeet"
+        self.ready, self.stopping, self.starts, self.fed = True, False, [], []
+        FakeEngine.made.append(self)
+
+    def new_stream(self, start):
+        self.starts.append(start)
+
+    def feed(self, data):
+        self.fed.append(data)
+
+    def stop(self):
+        self.stopping = True
+
+    def due(self, t):
+        return ""
+
+
+sys.path.insert(0, os.path.join(ROOT, "tools", "asr"))
+import asr_server  # noqa: E402
+
+
+class OwnTranscription(unittest.TestCase):
+    """0.28.0: the own transcription takes over when Muesli stops, one source at a time (engines simulated)."""
+
+    def setUp(self):
+        self.old_s = copilot.S
+        copilot.S = copilot.Settings({"MEETING_COPILOT_ASR": "asr-server", "MEETING_COPILOT_ASR_STALL_S": "20"})
+        FakeEngine.made = []
+        for name in ("ParakeetEngine", "DeepgramEngine"):
+            p = unittest.mock.patch.object(copilot, name, FakeEngine)
+            p.start()
+            self.addCleanup(p.stop)
+        p = unittest.mock.patch.object(copilot, "voice_lines", lambda *a: None)
+        p.start()
+        self.addCleanup(p.stop)
+        self.t = 1_000_000.0
+        p = unittest.mock.patch.object(copilot, "now", lambda: self.t)
+        p.start()
+        self.addCleanup(p.stop)
+        copilot.E.reset({"id": 7, "title": "T", "start": "2026-12-05T10:00:00Z"})
+        self.own = copilot.OWN = copilot.OwnTranscription()
+        self.own.check = (True, "", self.t)   # no background server check in these tests
+        self.own.tick(self.t)
+
+    def tearDown(self):
+        copilot.S = self.old_s
+        copilot.OWN = copilot.OwnTranscription()
+        copilot.E.reset(None)
+
+    def muesli(self, *texts, spoken=None):
+        lines = [{"id": copilot.E.muesli_last + i + 1, "who": "Others", "text": x, "start": 0, "end": 1, "label": "",
+                  "seen_at": self.t, "spoken_at": spoken} for i, x in enumerate(texts)]
+        copilot.E.muesli_last += len(lines)
+        copilot.add_lines(copilot.OWN.muesli_lines(lines, self.t), self.t)
+
+    def at(self, dt):
+        self.t += dt
+        self.own.tick(self.t)
+
+    def test_auto_takes_over_when_muesli_stops_and_gives_back(self):
+        self.muesli("hello")
+        self.at(10)
+        self.assertFalse(self.own.capture)                       # Muesli writes: nothing records
+        self.assertIn("Muesli is writing · backup ready", self.own.public()["status"])
+        self.at(15)                                              # 25 s without a Muesli line
+        self.assertTrue(self.own.capture and self.own.active)
+        self.assertTrue(copilot.E.meeting and self.own.public()["capture"])
+        eng = FakeEngine.made[-1]
+        self.assertEqual(self.own.audio("abc", 0, self.t * 1000, b"x"), (200, "ok"))
+        self.assertEqual(eng.fed, [b"x"])
+        self.assertEqual(self.own.audio("abc", 2, 0, b"y"), (409, "restart"))   # a piece was lost
+        self.assertEqual(self.own.audio("abc", 1, 0, b"y"), (409, "restart"))   # ... the whole recording restarts
+        self.assertEqual(self.own.audio("def", 0, self.t * 1000, b"z"), (200, "ok"))
+        eng.on_text("own words", self.t - 3, self.t - 1, "Parakeet")
+        last = copilot.E.lines[-1]
+        self.assertEqual((last["text"], last["src"], last["who"]), ("own words", "own", "You"))
+        self.assertGreater(last["id"], copilot.E.lines[-2]["id"])
+        self.assertEqual(self.own.public()["lag"]["last"], 1.0)
+        # Muesli comes back: a line already covered by the own one is left out, a newer one goes in
+        self.muesli("old, covered", "new", spoken=None)
+        self.assertEqual(copilot.E.lines[-1]["text"], "new")
+        self.t += 1
+        self.muesli("said before the own line", spoken=self.t - 3)
+        self.assertNotEqual(copilot.E.lines[-1]["text"], "said before the own line")
+        self.assertFalse(self.own.active)
+        eng.on_text("kept aside", self.t, self.t + 1, "Parakeet")   # Muesli writes: own lines only kept aside
+        self.assertNotEqual(copilot.E.lines[-1]["text"], "kept aside")
+        back = self.t
+        while self.t + 10 < back + copilot.OWN_HOLD_S:           # Muesli keeps writing: held for a minute
+            self.at(10)
+            self.muesli("Muesli again")
+            self.assertTrue(self.own.capture)
+        self.t = back + copilot.OWN_HOLD_S - 1
+        self.muesli("Muesli again")
+        self.at(2)
+        self.assertFalse(self.own.capture)                       # then off
+        self.assertTrue(eng.stopping)
+        self.assertEqual(self.own.audio("def", 1, 0, b"z"), (409, "off"))
+
+    def test_ids_never_collide_with_muesli_ids(self):
+        self.muesli("a", "b")                                    # Muesli ids 1, 2
+        self.at(25)
+        FakeEngine.made[-1].on_text("own", self.t, self.t + 1, "Parakeet")   # id 3
+        self.muesli("c")                                         # Muesli's id 3 becomes 4
+        self.assertEqual([f["id"] for f in copilot.E.lines], [1, 2, 3, 4])
+        self.assertEqual(copilot.E.muesli_last, 3)
+
+    def test_always_fills_the_gap_from_the_lines_kept_aside(self):
+        copilot.S.own_mode = "always"
+        self.muesli("hello", spoken=self.t)
+        self.at(1)
+        self.assertTrue(self.own.capture)
+        self.assertFalse(self.own.active)
+        eng = FakeEngine.made[-1]
+        self.own.audio("abc", 0, self.t * 1000, b"x")
+        eng.on_text("before the stop", self.t - 2, self.t - 1, "Parakeet")   # Muesli had it
+        self.t += 5
+        eng.on_text("Muesli missed this", self.t - 2, self.t - 1, "Parakeet")
+        self.assertEqual(copilot.E.lines[-1]["text"], "hello")   # kept aside while Muesli writes
+        self.at(20)
+        self.assertTrue(self.own.active)
+        self.assertEqual([f["text"] for f in copilot.E.lines], ["hello", "Muesli missed this"])
+
+    def test_read_errors_count_as_stopped(self):
+        self.muesli("hello")
+        self.own.read_failed("disk I/O error")
+        self.at(1)
+        self.assertFalse(self.own.capture)
+        self.own.read_failed("disk I/O error")
+        self.at(1)
+        self.assertTrue(self.own.capture and self.own.active)
+        self.assertIn("Muesli cannot be read", self.own.public()["status"])
+
+    def test_off_and_no_engine(self):
+        copilot.S.own_mode = "off"
+        self.at(60)
+        self.assertFalse(self.own.capture)
+        self.assertEqual(self.own.public()["status"], "Off")
+        copilot.S.own_mode, copilot.S.asr = "auto", []
+        self.at(60)
+        self.assertFalse(self.own.capture)
+        self.assertIn("Not set up", self.own.public()["status"])
+
+    def test_parakeet_failure_moves_to_deepgram_with_a_key(self):
+        with unittest.mock.patch.dict(os.environ, {copilot.DEEPGRAM_KEY_ENV: "k"}):
+            self.assertEqual(copilot.own_engines(), ["Parakeet", "Deepgram"])
+            self.at(25)
+            first = FakeEngine.made[-1]
+            self.assertEqual(self.own.audio("abc", 0, self.t * 1000, b"x"), (200, "ok"))
+            first.on_fail(first, "the server process ended (1)")
+            second = FakeEngine.made[-1]
+            self.assertEqual(second.name, "Deepgram")
+            self.assertEqual(self.own.audio("abc", 1, 0, b"y"), (409, "restart"))   # a fresh WebM header for it
+            self.assertEqual(self.own.audio("new", 0, self.t * 1000, b"h"), (200, "ok"))
+            self.assertEqual(second.fed, [b"h"])
+            second.on_fail(second, "Deepgram: refused")
+            self.assertIn("own transcription failed", self.own.public()["status"])
+
+    def test_meeting_end_stops_the_capture(self):
+        self.at(25)
+        eng = FakeEngine.made[-1]
+        copilot.E.meeting = None
+        self.at(1)
+        self.assertFalse(self.own.capture)
+        self.assertTrue(eng.stopping)
+        self.assertEqual(self.own.public()["status"], "Waiting for a Muesli meeting")
+
+
+class PageSettings(unittest.TestCase):
+    """0.28.0: the ⚙ sets the own transcription mode and the question word, saved on the Mac; a config changed
+    since wins."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.old = (copilot.S, copilot.CONTEXT_ON)
+        copilot.CONTEXT_ON = True
+
+    def tearDown(self):
+        copilot.S, copilot.CONTEXT_ON = self.old
+
+    def settings(self, **cfg):
+        copilot.S = copilot.Settings({"MEETING_COPILOT_DATA_DIR": self.tmp.name,
+                                      **{"MEETING_COPILOT_" + k: v for k, v in cfg.items()}})
+        copilot.load_page_settings()
+        return copilot.S
+
+    def test_saved_and_given_back(self):
+        s = self.settings()
+        self.assertEqual((s.own_mode, s.question_word), ("auto", "pergunta"))
+        copilot.set_page_settings("always", "Question")
+        self.assertEqual((copilot.S.own_mode, copilot.S.question_word), ("always", "Question"))
+        s = self.settings()
+        self.assertEqual((s.own_mode, s.question_word), ("always", "Question"))
+        copilot.set_page_settings(question_word="")
+        self.assertEqual(self.settings().question_word, "")      # empty: spoken questions off
+        s = self.settings(QUESTION_WORD="ask")                    # the config changed since: it wins
+        self.assertEqual((s.own_mode, s.question_word), ("always", "ask"))
+        self.assertEqual(self.settings(OWN_TRANSCRIPTION="off").own_mode, "off")
+
+    def test_question_word_check(self):
+        ok = copilot.question_word_ok
+        for w in ("pergunta", "Pergunta", "hey copilot", "pré-pergunta", ""):
+            self.assertTrue(ok(w), w)
+        for w in ("x" * 41, "a b c d", "1234", "ask!", None, 3, "two  spaces"):
+            self.assertFalse(ok(w), w)
+
+    def test_bad_mode_in_config(self):
+        s = copilot.Settings({"MEETING_COPILOT_OWN_TRANSCRIPTION": "sometimes"})
+        self.assertEqual(s.own_mode, "auto")
+        self.assertTrue(any("OWN_TRANSCRIPTION" in n for n in s.notices))
+
+
+class Segmenter(unittest.TestCase):
+    """0.28.0: the server cuts the audio into pieces of about 3 s, at quiet moments; silence goes nowhere."""
+
+    @staticmethod
+    def sound(seconds, loud):
+        from array import array
+        n = int(seconds * asr_server.RATE)
+        amp = 3000 if loud else 20
+        return array("h", (int(amp * math.sin(i / 3.0)) for i in range(n)))
+
+    def run_seg(self, parts):
+        seg, out = asr_server.Segmenter(), []
+        for secs, loud in parts:
+            out += seg.push(self.sound(secs, loud))
+        last = seg.flush()
+        return out + ([last] if last else [])
+
+    def test_pause_ends_a_piece_and_silence_is_dropped(self):
+        pieces = self.run_seg([(2, False), (2.5, True), (1, False), (3, False)])
+        self.assertEqual(len(pieces), 1)
+        t0, t1, samples = pieces[0]
+        self.assertAlmostEqual(t0, 1.7, delta=0.15)              # 0.3 s lead-in before the speech
+        self.assertLessEqual(t1, 4.8)
+        self.assertEqual(len(samples), round((t1 - t0) * asr_server.RATE))
+
+    def test_long_speech_is_cut_under_max(self):
+        pieces = self.run_seg([(0.5, False), (10, True), (1, False)])
+        self.assertGreaterEqual(len(pieces), 3)
+        for t0, t1, _ in pieces:
+            self.assertLessEqual(t1 - t0, asr_server.Segmenter.MAX_S + 0.01)
+        self.assertEqual([round(p[1], 1) for p in pieces[:-1]], [round(p[0], 1) for p in pieces[1:]])   # no gap
+
+    def test_short_sentence_goes_after_a_pause(self):
+        pieces = self.run_seg([(0.5, False), (0.8, True), (1.0, False)])
+        self.assertEqual(len(pieces), 1)
+        self.assertLess(pieces[0][1], 2.3)                        # sent after the pause, not at the end
+
+
+class DeepgramClient(unittest.TestCase):
+    """0.28.0: the reserve engine talks to Deepgram through the small WebSocket client (a local fake server)."""
+
+    def test_stream_to_a_fake_deepgram(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        got = {}
+
+        def serve():
+            c, _ = srv.accept()
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += c.recv(4096)
+            got["head"] = head.decode()
+            key = re.search(r"Sec-WebSocket-Key: (\S+)", got["head"]).group(1)
+            acc = base64.b64encode(hashlib.sha1((key + copilot.WebSocket.GUID).encode()).digest()).decode()
+            c.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                       f"Sec-WebSocket-Accept: {acc}\r\n\r\n").encode())
+            b1, b2 = c.recv(2)
+            n = b2 & 0x7F
+            mask = c.recv(4)
+            data = b""
+            while len(data) < n:
+                data += c.recv(n - len(data))
+            got["audio"] = bytes(x ^ mask[i % 4] for i, x in enumerate(data))
+            msg = json.dumps({"type": "Results", "is_final": True, "start": 1.5, "duration": 2.0,
+                              "channel": {"alternatives": [{"transcript": "olá mundo"}]}}).encode()
+            c.sendall(bytes([0x81, 126]) + struct.pack(">H", len(msg)) + msg)   # a 16-bit length, as most results
+            time.sleep(0.5)
+            c.close()
+
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        old = copilot.S
+        copilot.S = copilot.Settings({"MEETING_COPILOT_DEEPGRAM_URL": f"ws://127.0.0.1:{port}/v1/listen"})
+        texts = []
+        try:
+            eng = copilot.DeepgramEngine("secret-key", lambda *a: texts.append(a), lambda e, why: texts.append(why))
+            eng.new_stream(100.0)
+            eng.feed(b"webm-bytes")
+            self.assertTrue(wait_for(lambda: texts, 5))
+            eng.stop()
+        finally:
+            copilot.S = old
+            srv.close()
+        self.assertEqual(texts[0], ("olá mundo", 101.5, 103.5, "Deepgram"))
+        self.assertEqual(got["audio"], b"webm-bytes")
+        self.assertIn("Authorization: Token secret-key", got["head"])
+        self.assertIn("model=nova-3", got["head"])
+        self.assertIn("language=multi", got["head"])
+
+    def test_key_file_must_be_private(self):
+        old = copilot.S
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "key")
+            with open(path, "w") as f:
+                f.write("abc\n")
+            try:
+                copilot.S = copilot.Settings({"MEETING_COPILOT_DEEPGRAM_KEY_FILE": path})
+                with unittest.mock.patch.dict(os.environ, {copilot.DEEPGRAM_KEY_ENV: ""}):
+                    if os.name == "posix":
+                        os.chmod(path, 0o644)
+                        notes = []
+                        self.assertEqual(copilot.deepgram_key(notes), "")
+                        self.assertTrue(notes)
+                        os.chmod(path, 0o600)
+                    self.assertEqual(copilot.deepgram_key(), "abc")
+            finally:
+                copilot.S = old
 
 
 if __name__ == "__main__":

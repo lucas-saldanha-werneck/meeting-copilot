@@ -78,6 +78,15 @@
   #vision figure { margin: 0; }
   #vision img { display: block; max-width: 220px; max-height: 140px; border: 1px solid var(--line); border-radius: 6px; }
   #vision .msg { color: var(--corr); max-width: 60ch; }
+  #gearbtn { background: none; color: var(--dim); font-size: 18px; padding: 2px 6px; }
+  #gear { display: none; margin: 12px 16px 0; padding: 10px 12px; background: var(--card); border-radius: 10px; font-size: 13px; }
+  #gear.open { display: block; }
+  #gear h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; margin: 0 0 8px; color: var(--dim); }
+  #gear .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+  #gear select, #gear input { background: var(--bg); color: var(--txt); border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; font: inherit; }
+  #gear .note { color: var(--dim); font-size: 12px; }
+  #ownstat.warn { color: var(--corr); }
+  @media (pointer: coarse) { #gear select, #gear input { font-size: 16px; } }
 </style>
 </head>
 <body>
@@ -94,6 +103,7 @@
   <button id="look" title="Point this phone's camera at something (the Mac screen, a paper) and get insights and answers about it; no meeting needed"></button>
   <button id="mic" title="Hold this Mac's microphone open (nothing is recorded or sent) so Muesli keeps an app on it when no call app is open; closes when the Muesli recording ends"></button>
   <button id="pair" title="Show a code to log in another browser or device">Pair a device</button>
+  <button id="gearbtn" title="Settings" aria-label="Settings" aria-expanded="false">⚙</button>
   <select id="lang" aria-label="Language" title="Language of the suggestions, facts and Look answers (from the next round)"></select>
 </header>
 
@@ -103,6 +113,18 @@
 </div>
 
 <div id="micmsg" role="status"></div>
+
+<section id="gear" aria-label="Settings">
+  <h2>Settings</h2>
+  <div class="row"><label for="ownmode">Own transcription</label>
+    <select id="ownmode" title="The copilot transcribes this Mac's microphone itself (the page on the Mac must be open)"></select></div>
+  <div class="row"><span id="ownstat" role="status"></span></div>
+  <div class="note">It hears this Mac's microphone only: the room, or only you with headphones (not the other side of a call).</div>
+  <form class="row" id="qwform"><label for="qword">Question word</label>
+    <input id="qword" maxlength="40" autocomplete="off" size="14">
+    <button>Save</button> <span id="qwmsg" class="note"></span></form>
+  <div class="note">A line that starts with this word is a question for the copilot. Empty: off.</div>
+</section>
 
 <div id="campanel">
   <video id="camv" playsinline muted hidden></video>
@@ -180,7 +202,7 @@ async function refresh(wait) {
   document.getElementById("title").textContent = e.meeting ? e.meeting.title : "";
   // the Mac was updated while this page stayed open (the page itself is never cached: Cache-Control no-store):
   // load the new page, but never while the camera runs (a reload would stop Look)
-  if (e.version && pageVersion && e.version !== pageVersion && !cam.stream && !mic.stream) { location.reload(); return; }
+  if (e.version && pageVersion && e.version !== pageVersion && !cam.stream && !mic.stream && !own.stream) { location.reload(); return; }
   pageVersion = pageVersion || e.version;
   last = e;
   screenWake(!!e.live);
@@ -196,6 +218,7 @@ async function refresh(wait) {
   if (!screenMsg) sb.textContent = v.screen_on ? "Screen shared with AI · stop" : "Share screen with AI";
   cameraUI(e, v);
   micUI(e);
+  ownUI(e);
   lookUI(e);
   langUI(e.language, langAt);
   modelUI(e.ai_model);
@@ -245,7 +268,7 @@ async function refresh(wait) {
     document.getElementById("goalsTxt").value = (e.goals || []).map(x => x.text).join("\n");
   }
   document.getElementById("lines").innerHTML = (e.lines || []).slice(-3).map(f =>
-    `<div>${f.who === "You" ? "You" : "Others"}: ${esc(f.text)}</div>`).join("") +
+    `<div>${f.who === "You" ? "You" : "Others"}${f.src === "own" ? " (own)" : ""}: ${esc(f.text)}</div>`).join("") +
     (e.errors || []).map(x => `<div style="color:var(--warn)">${esc(x)}</div>`).join("");
   return true;
 }
@@ -582,6 +605,106 @@ const camHide = () => { if (cam.stream) { const p = camOffPath(); camStopLocal()
 document.addEventListener("visibilitychange", () => { if (document.hidden) camHide(); });
 window.addEventListener("pagehide", camHide);
 
+// ---- own transcription: while the copilot asks for it (own.capture), the page on the Mac records the Mac's
+// microphone (MediaRecorder, WebM/Opus, no AudioContext) and sends a piece every half second, in order, to
+// POST /own/audio. A 409 "restart" starts a new recording (a piece was lost, or another engine took over).
+const own = { stream: null, rec: null, id: "", seq: 0, start: 0, busy: false, denied: false, retryAt: 0, chain: Promise.resolve() };
+function ownStop() {
+  own.id = "";
+  if (own.rec && own.rec.state !== "inactive") { try { own.rec.stop(); } catch {} }
+  own.rec = null;
+  if (own.stream) own.stream.getTracks().forEach(t => { t.onended = null; t.stop(); });
+  own.stream = null;
+}
+function ownRecord() {
+  if (own.rec && own.rec.state !== "inactive") { own.id = ""; try { own.rec.stop(); } catch {} }
+  if (!own.stream) return;
+  const type = window.MediaRecorder && MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "";
+  const rec = new MediaRecorder(own.stream, type ? { mimeType: type, audioBitsPerSecond: 32000 } : {});
+  const id = Math.random().toString(36).slice(2, 12);
+  own.rec = rec; own.id = id; own.seq = 0; own.start = Date.now();
+  const start = own.start;
+  rec.ondataavailable = ev => {
+    if (!ev.data.size || own.id !== id) return;
+    const seq = own.seq++;
+    own.chain = own.chain.then(async () => {
+      if (own.id !== id) return;
+      let r = null, why = "";
+      try {
+        r = await fetch(`/own/audio?stream=${id}&seq=${seq}&start=${start}`, { method: "POST", headers: { "Content-Type": "audio/webm" }, body: ev.data });
+        why = r.ok ? "" : await r.text();
+      } catch { why = "network"; }
+      if (own.id !== id || !why) return;
+      if (why === "off" || why === "busy") { ownStop(); own.retryAt = Date.now() + (why === "busy" ? 10000 : 0); return; }
+      own.id = "";
+      setTimeout(() => { if (own.stream && !own.id) ownRecord(); }, 1000);
+    });
+  };
+  rec.start(500);
+}
+async function ownOpen() {
+  own.busy = true;
+  try {
+    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)) throw new Error("no microphone recording in this page");
+    const s = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    if (!(last.own || {}).capture) s.getTracks().forEach(t => t.stop());
+    else {
+      own.stream = s;
+      s.getAudioTracks().forEach(t => { t.onended = () => { if (own.stream === s) { ownStop(); own.retryAt = Date.now() + 5000; } }; });
+      ownRecord();
+    }
+  } catch (ex) {
+    const no = ex && ex.name === "NotAllowedError";
+    if (no) own.denied = true; else own.retryAt = Date.now() + 10000;
+    post("/own", { error: no ? "denied" : "error" }, true).catch(() => {});
+  }
+  own.busy = false;
+}
+let qwBusy = false;
+function ownUI(e) {
+  const o = e.own || {};
+  const sel = document.getElementById("ownmode");
+  const key = JSON.stringify(o.modes || []);
+  if (sel.dataset.key !== key) {
+    sel.dataset.key = key;
+    sel.innerHTML = (o.modes || []).map(m => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join("");
+  }
+  if (document.activeElement !== sel) sel.value = o.mode || "auto";
+  const st = document.getElementById("ownstat");
+  st.textContent = (o.status || "") + (o.lag ? ` · speech to text ${o.lag.median} s` : "");
+  st.className = /failed|not answering|blocked|could not|open this page|cannot/.test(o.status || "") ? "warn" : "";
+  const q = document.getElementById("qword");
+  if (!qwBusy && document.activeElement !== q) q.value = o.question_word || "";
+  q.placeholder = o.question_word_default ? `default: ${o.question_word_default}` : "off";
+  // only the page on the Mac records, and only while the copilot asks for it
+  if (!(o.capture && onMac)) { if (own.stream || own.rec) ownStop(); own.denied = false; own.retryAt = 0; return; }
+  if (!own.stream && !own.busy && !own.denied && Date.now() >= own.retryAt) ownOpen();
+}
+document.getElementById("gearbtn").onclick = () => {
+  const g = document.getElementById("gear"), open = !g.classList.contains("open");
+  g.classList.toggle("open", open);
+  document.getElementById("gearbtn").setAttribute("aria-expanded", open);
+};
+document.getElementById("ownmode").onchange = async ev => {
+  let ok = false;
+  try { ok = (await post("/settings", { own_mode: ev.target.value })).ok; } catch {}
+  if (!ok) document.getElementById("ownstat").textContent = "did not work, try again";
+  ev.target.blur();
+  refresh();
+};
+document.getElementById("qwform").onsubmit = async ev => {
+  ev.preventDefault();
+  const q = document.getElementById("qword"), m = document.getElementById("qwmsg");
+  qwBusy = true;
+  let r = null;
+  try { r = await post("/settings", { question_word: q.value.trim() }); } catch {}
+  qwBusy = false;
+  m.textContent = r && r.ok ? "saved" : r ? await r.text() : "did not work, try again";
+  setTimeout(() => m.textContent = "", 4000);
+  q.blur();
+  refresh();
+};
+
 // ---- language: the choices come from /state (the Mac's list), so every open page shows the same one.
 // langSeq goes up when a pick starts and again when the Mac has answered: a /state reply to a request sent
 // before that (maybe read on the Mac before the change) never puts the old value back in the menu.
@@ -713,7 +836,7 @@ document.getElementById("save").onclick = async () => {
     try { ok = await refresh(true); } catch {}
     // holding the microphone: no timer between two polls (a hidden tab slows timers to once a minute, and the
     // microphone must be let go within seconds); the Mac holds each poll up to 2 s itself
-    if (!(ok && mic.stream)) await new Promise(res => setTimeout(res, ok ? 50 : 2000));
+    if (!(ok && (mic.stream || own.stream))) await new Promise(res => setTimeout(res, ok ? 50 : 2000));
   }
 })();
 </script>
