@@ -299,6 +299,8 @@
 #MEETING_COPILOT_DEEPGRAM_KEY_FILE=
 # multi (mixed languages) or a code like pt-BR. Default: multi.
 #MEETING_COPILOT_DEEPGRAM_LANGUAGE=multi
+# The Deepgram live endpoint (for a proxy or a test server). Default: wss://api.deepgram.com/v1/listen
+#MEETING_COPILOT_DEEPGRAM_URL=
 # Most often a changed picture is looked at by the AI in Look mode, seconds (at least 3).
 #MEETING_COPILOT_LOOK_S=3
 # Seconds between two looks at the camera picture in Look mode (at least 2); as for
