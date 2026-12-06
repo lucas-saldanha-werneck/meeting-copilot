@@ -55,7 +55,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.28.1"
+__version__ = "0.28.2"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -4370,12 +4370,25 @@ ASK_WARM_EVERY_S = 3.0
 _ask_warm_at = [0.0]
 
 
+def ask_spare_fill() -> None:
+    """Starts the spare `claude -p` for the next question, with the command that question will run: on the
+    remote machine while it answers (REMOTE.use()), here otherwise. Armed spare only; not with E.lock."""
+    try:
+        cmd, env, cwd = claude_command(personalize(PROMPT_ASK), S.look_fast_model or S.model, schema=SCHEMA_LOOK,
+                                       stream=True, remote=REMOTE.use())
+    except (RuntimeError, OSError) as ex:
+        error(f"ask: no spare claude: {ex}")
+        return
+    ASK_SPARE.fill(spare_key(cmd, env), cmd, env, cwd)
+
+
 def ask_keep_warm() -> None:
-    """During a live meeting with the AI allowed, the trigger word set and LOOK_WARM on: a spare `claude -p` for
-    the next spoken question is running, so its answer does not wait for `claude` to start (about 2 s of 5).
-    Without those it is stopped. Called from the loop (ai_reconcile); not with E.lock."""
+    """During a live meeting with the AI allowed and LOOK_WARM on: a spare `claude -p` for the next question
+    (typed or spoken) is running, so its answer does not wait for `claude` to start (2 s here, 2-3 s more
+    through the remote machine). Without those it is stopped. Called from the loop (ai_reconcile); not with
+    E.lock."""
     with E.lock:
-        want = bool(S.question_word and S.look_warm and S.claude and E.meeting is not None and E.ai_allowed())
+        want = bool(S.look_warm and S.claude and E.meeting is not None and E.ai_allowed())
     if not want:
         ASK_SPARE.stop()
         return
@@ -4384,13 +4397,7 @@ def ask_keep_warm() -> None:
         return
     _ask_warm_at[0] = t
     ASK_SPARE.arm()
-    try:
-        cmd, env, cwd = claude_command(personalize(PROMPT_ASK), S.look_fast_model or S.model, schema=SCHEMA_LOOK,
-                                       stream=True)
-    except (RuntimeError, OSError) as ex:
-        error(f"ask: no spare claude: {ex}")
-        return
-    ASK_SPARE.fill(spare_key(cmd, env), cmd, env, cwd)
+    ask_spare_fill()
 
 
 def ask_text_run(q: str, said_at: float | None = None, source: str = "typed") -> None:
@@ -7605,6 +7612,9 @@ def eval_answer(c: dict) -> tuple[str, float]:
         E.reset({"id": 1, "title": "Eval", "start": ""})
         E.lines, E.last_id = [dict(f) for f in lines], lines[-1]["id"]
     if c.get("mode", "fact") == "ask":
+        if S.look_warm:      # the page keeps a spare claude ready during a meeting: the same here
+            ASK_SPARE.arm()
+            ask_spare_fill()
         return ask_text_answer(str(c["question"]).strip())
     seen = lines[-1]["id"] - 1
     with E.lock:
@@ -7669,6 +7679,7 @@ def eval_run(cfg: dict, path: Path, yes: bool, max_cost: float | None = None, ou
             print(f"  {c['id']:>8} {'ok   ' if row['correct'] else 'WRONG'} {row['seconds']:5.1f} s ${row['cost']:.4f}"
                   f"{' (doubtful)' if row['doubtful'] else ''}", flush=True)
         FACT_SPARE.stop()
+        ASK_SPARE.stop()
     if out_path:
         out_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     if not rows:

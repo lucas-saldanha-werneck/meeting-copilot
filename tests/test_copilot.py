@@ -7715,9 +7715,24 @@ class SpokenQuestion(unittest.TestCase):
             copilot.ask_keep_warm()
             self.assertFalse(copilot.ASK_SPARE.armed)
         copilot.E.reset({"id": 1, "title": "T", "start": "2026-12-05T10:00:00Z"})
-        self.use(QUESTION_WORD="")                               # the trigger off: no spare
-        copilot.ask_keep_warm()
-        self.assertFalse(copilot.ASK_SPARE.armed)
+        self.use(QUESTION_WORD="")                               # trigger off: typed questions still use it
+        copilot._ask_warm_at[0] = 0.0
+        with unittest.mock.patch.object(copilot.ASK_SPARE, "fill", lambda *a: filled.append(a)):
+            copilot.ask_keep_warm()
+        self.assertTrue(copilot.ASK_SPARE.armed)
+        self.assertEqual(len(filled), 2)
+
+    def test_the_spare_runs_where_the_question_will_run(self):
+        # through the remote machine the spare is the remote command: a local one would never be taken
+        filled = []
+        self.addCleanup(copilot.ASK_SPARE.stop)
+        copilot.ASK_SPARE.arm()
+        copilot.S.remote = ["ssh", "myserver", "claude"]
+        with unittest.mock.patch.object(copilot.REMOTE, "use", return_value=True), \
+                unittest.mock.patch.object(copilot.ASK_SPARE, "fill", lambda *a: filled.append(a)):
+            copilot.ask_spare_fill()
+        self.assertIn("myserver", filled[0][1])
+        self.assertEqual(filled[0][0], copilot.spare_key(filled[0][1], filled[0][2]))
 
     def test_lines_reading_does_not_break_on_an_error(self):
         with unittest.mock.patch.object(copilot, "voice_lines", side_effect=RuntimeError("boom")):
