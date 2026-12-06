@@ -7727,11 +7727,11 @@ class SpokenQuestion(unittest.TestCase):
         filled = []
         self.addCleanup(copilot.ASK_SPARE.stop)
         copilot.ASK_SPARE.arm()
-        copilot.S.remote = ["ssh", "myserver", "claude"]
+        copilot.S.remote = ["myserver-claude"]
         with unittest.mock.patch.object(copilot.REMOTE, "use", return_value=True), \
                 unittest.mock.patch.object(copilot.ASK_SPARE, "fill", lambda *a: filled.append(a)):
             copilot.ask_spare_fill()
-        self.assertIn("myserver", filled[0][1])
+        self.assertEqual(filled[0][1][0], "myserver-claude")
         self.assertEqual(filled[0][0], copilot.spare_key(filled[0][1], filled[0][2]))
 
     def test_lines_reading_does_not_break_on_an_error(self):
