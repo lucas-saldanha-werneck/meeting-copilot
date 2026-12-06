@@ -7509,5 +7509,189 @@ class FastSayThis(unittest.TestCase):
             self.assertEqual(code, 200)
 
 
+class SpokenQuestion(unittest.TestCase):
+    """0.27.0: a transcript line that starts with the trigger word is a question for the copilot (AI simulated)."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.t, True)
+        self.notes = os.path.join(self.t, "notes")
+        os.mkdir(self.notes)
+        with open(os.path.join(self.notes, "prices.md"), "w", encoding="utf-8") as f:
+            f.write("Window cleaning contract: R$ 4.200 per month, renewed in March.\n")
+        self.cfg = {"MEETING_COPILOT_DATA_DIR": os.path.join(self.t, "data"), "MEETING_COPILOT_SEARCH_DIRS": self.notes,
+                    "MEETING_COPILOT_CONFIRM_AI": "0"}
+        self.use()
+        self.calls = []
+        patch = unittest.mock.patch.object(copilot, "run_claude", self.fake)
+        patch.start()
+        self.addCleanup(patch.stop)
+        v = unittest.mock.patch.object(copilot, "VOICE_JOIN_S", 0.4)
+        v.start()
+        self.addCleanup(v.stop)
+        copilot.E.reset({"id": 1, "title": "T", "start": "2026-12-05T10:00:00Z"})
+        copilot.E.look_items, copilot.E.ask_busy, copilot.E.ask_queue = [], False, []
+        copilot.E.voice_seen, copilot.E.voice_held = {}, None
+        copilot.E.look_on = False
+        copilot.E.last_id = 5      # not the first read of the meeting
+
+    def use(self, **extra):
+        copilot.S = copilot.Settings({**self.cfg, **{"MEETING_COPILOT_" + k: v for k, v in extra.items()}})
+        copilot.S.claude = "/bin/true"
+
+    def fake(self, system_prompt, message, model, **kw):
+        self.calls.append(message)
+        time.sleep(getattr(self, "delay", 0))
+        return {"structured_output": {"items": [{"kind": "answer", "text": "Answer %d." % len(self.calls)}]},
+                "total_cost_usd": 0.001}
+
+    def say(self, *texts, who="Me", first=False):
+        base = copilot.E.last_id
+        lines = [{"id": base + i + 1, "who": who, "text": x, "start": 0, "end": 1, "label": "", "spoken_at": None}
+                 for i, x in enumerate(texts)]
+        copilot.E.last_id = base + len(lines)
+        copilot.voice_lines(lines, first, copilot.now())
+
+    def settle(self, n):
+        self.assertTrue(wait_for(lambda: len(copilot.E.look_items) >= n and not copilot.E.ask_busy, 5), copilot.E.look_items)
+
+    def test_trigger_word_parsing(self):
+        sq = copilot.spoken_question
+        self.assertEqual(sq("Pergunta: what is the budget?", "pergunta"), "what is the budget?")
+        self.assertEqual(sq("  pergunta, qual o orçamento?", "pergunta"), "qual o orçamento?")
+        self.assertEqual(sq("PERGUNTA - quanto custa", "Pergunta"), "quanto custa")
+        self.assertEqual(sq("Pergunta", "pergunta"), "")
+        self.assertEqual(sq("Pergunta... quando vence?", "pergunta"), "quando vence?")
+        self.assertIsNone(sq("perguntas sobre o contrato", "pergunta"))
+        self.assertIsNone(sq("Eu tenho uma pergunta", "pergunta"))
+        self.assertEqual(sq("Pergúnta: x y z", "pergunta"), "x y z")          # accents do not matter
+        self.assertEqual(sq("Pergunta: x", "Pergúnta"), "x")
+        self.assertEqual(sq("Question: when is it due?", "question"), "when is it due?")
+        self.assertEqual(sq("hey copilot, what time is it", "hey copilot"), "what time is it")
+        self.assertFalse(copilot.looks_cut("What is the monthly price of the contract?"))
+        self.assertTrue(copilot.looks_cut("What is the monthly price of"))
+        self.assertTrue(copilot.looks_cut("What price?"))
+        self.assertTrue(copilot.looks_cut(""))
+
+    def test_word_setting(self):
+        self.assertEqual(copilot.Settings({}).question_word, "pergunta")
+        self.assertEqual(copilot.Settings({"MEETING_COPILOT_QUESTION_WORD": "Question"}).question_word, "Question")
+        for off in ("", "off", "OFF", "0"):
+            self.assertEqual(copilot.Settings({"MEETING_COPILOT_QUESTION_WORD": off}).question_word, "", off)
+
+    def test_complete_question_goes_to_the_top_of_ask_with_notes(self):
+        self.say("Pergunta: how much is the window cleaning contract per month?")
+        self.settle(1)
+        item = copilot.E.look_items[-1]
+        self.assertEqual((item["kind"], item["q"]), ("answer", "how much is the window cleaning contract per month?"))
+        self.assertIn("NOTES FOUND", self.calls[0])
+        self.assertIn("R$ 4.200 per month", self.calls[0])      # the same text search over the notes
+        self.assertIn("## QUESTION\nhow much is the window cleaning contract per month?", self.calls[0])
+        self.assertEqual(copilot.E.public()["look"]["items"][-1]["text"], "Answer 1.")   # the newest is the last: the page shows it first
+
+    def test_not_a_question_and_off(self):
+        self.say("We should ask a question about the contract.", "Perguntas frequentes are on the wiki.")
+        time.sleep(0.3)
+        self.assertEqual(self.calls, [])
+        self.use(QUESTION_WORD="")
+        self.say("Pergunta: what is the price per month of the contract?")
+        time.sleep(0.3)
+        self.assertEqual(self.calls, [])
+
+    def test_cut_question_is_joined_with_the_next_line(self):
+        self.say("Pergunta: what is the price per month", "of the window cleaning contract?")
+        self.settle(1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(copilot.E.look_items[-1]["q"], "what is the price per month of the window cleaning contract?")
+
+    def test_cut_question_with_no_next_line_goes_alone(self):
+        self.say("Pergunta: what is the price per month")
+        self.assertEqual(self.calls, [])                          # waiting for the next line
+        self.settle(1)
+        self.assertEqual(copilot.E.look_items[-1]["q"], "what is the price per month")
+
+    def test_other_speaker_or_a_new_question_does_not_join(self):
+        self.say("Pergunta: what is the price per month")
+        self.say("Yes, I agree with that.", who="Others")
+        self.settle(1)
+        self.assertEqual(copilot.E.look_items[-1]["q"], "what is the price per month")
+        self.say("Pergunta: when does it renew in the year?")
+        self.say("Pergunta: who signed the contract for us?")
+        self.settle(3)
+        self.assertEqual(sorted(i["q"] for i in copilot.E.look_items[1:]),
+                         ["when does it renew in the year?", "who signed the contract for us?"])
+
+    def test_the_same_question_is_answered_once(self):
+        self.say("Pergunta: what is the price per month of the contract?")
+        self.settle(1)
+        self.say("pergunta, What is the price per month of the contract?")     # said again, or read again
+        time.sleep(0.3)
+        self.assertEqual(len(self.calls), 1)
+        copilot.E.last_id = 0                                      # a restart reads the old lines again
+        self.say("Pergunta: what is the price per month of the contract?")
+        time.sleep(0.3)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_question_while_another_is_answered_waits_its_turn(self):
+        self.delay = 0.5
+        self.say("Pergunta: what is the price per month of the contract?")
+        self.say("Pergunta: when does the contract renew in the year?")
+        self.settle(2)
+        self.assertEqual([i["text"] for i in copilot.E.look_items], ["Answer 1.", "Answer 2."])
+
+    def test_old_lines_and_late_joins_ask_nothing(self):
+        self.say("Pergunta: what is the price per month of the contract?", first=True)   # a restart's history
+        lines = [{"id": 99, "who": "Me", "text": "Pergunta: when does the contract renew?", "spoken_at": copilot.now() - 600}]
+        copilot.voice_lines(lines, False, copilot.now())
+        time.sleep(0.3)
+        self.assertEqual(self.calls, [])
+
+    def test_ai_off_for_the_meeting_sends_nothing(self):
+        self.use(CONFIRM_AI="1")
+        copilot.E.ai_for = None
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.say("Pergunta: what is the price per month of the contract?")
+        time.sleep(0.3)
+        self.assertEqual(self.calls, [])
+        self.assertIn("the AI is off for this meeting", out.getvalue())
+        copilot.E.ai_for = 1                                       # turned on: the same question now goes
+        self.say("Pergunta: what is the price per month of the contract?")
+        self.settle(1)
+
+    def test_with_look_on_the_spoken_question_goes_to_the_look_round(self):
+        copilot.S.look = True
+        copilot.E.look_on = True
+        copilot.E.look_question = ""
+        self.say("Pergunta: what does the screen show right now?")
+        self.assertEqual(copilot.E.look_question, "what does the screen show right now?")
+        self.assertEqual(self.calls, [])
+
+    def test_a_spare_claude_waits_during_a_live_meeting_only(self):
+        filled = []
+        copilot._ask_warm_at[0] = 0.0
+        self.addCleanup(copilot.ASK_SPARE.stop)
+        with unittest.mock.patch.object(copilot.ASK_SPARE, "fill", lambda *a: filled.append(a)):
+            copilot.ask_keep_warm()
+            self.assertTrue(copilot.ASK_SPARE.armed)
+            self.assertEqual(len(filled), 1)
+            self.assertIn("--json-schema", filled[0][1])
+            copilot.E.meeting = None                             # no meeting: no spare
+            copilot.ask_keep_warm()
+            self.assertFalse(copilot.ASK_SPARE.armed)
+        copilot.E.reset({"id": 1, "title": "T", "start": "2026-12-05T10:00:00Z"})
+        self.use(QUESTION_WORD="")                               # the trigger off: no spare
+        copilot.ask_keep_warm()
+        self.assertFalse(copilot.ASK_SPARE.armed)
+
+    def test_lines_reading_does_not_break_on_an_error(self):
+        with unittest.mock.patch.object(copilot, "voice_lines", side_effect=RuntimeError("boom")):
+            con = unittest.mock.Mock()
+            with unittest.mock.patch.object(copilot, "new_lines", return_value=[{"id": 1, "who": "Me", "text": "x", "label": "", "start": 0, "end": 1}]):
+                copilot.E.last_id = 0
+                copilot.read_new_lines(con, 1)
+        self.assertEqual(copilot.E.last_id, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
