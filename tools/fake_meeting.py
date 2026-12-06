@@ -104,11 +104,13 @@ def speak(target: Path, interval: float, script=SCRIPT) -> None:
             "(meeting_id, timestamp_label, speaker, start_seconds, end_seconds, text) VALUES (?,?,?,?,?,?)",
             (mid, f"00:{int(t // 60):02d}:{int(t % 60):02d}", who, t, t + dur, text),
         )
-        con.commit()
+        if interval:                  # a live meeting: one line at a time
+            con.commit()
         print(f"[{t:5.0f}s] {who}: {text[:60]}", flush=True)
         t += dur + 1
         if interval:
             time.sleep(interval)
+    con.commit()                      # interval 0 (the tests): the whole script lands at once, never half read
     con.close()
 
 

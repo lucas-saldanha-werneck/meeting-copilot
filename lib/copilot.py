@@ -55,7 +55,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.28.0"
+__version__ = "0.28.1"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
