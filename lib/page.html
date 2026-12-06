@@ -65,6 +65,8 @@
   #looksec .deeptag { font-size: 11px; color: var(--corr); margin-right: 6px; }
   #looksec .old { text-decoration: line-through; opacity: .6; }
   #looksec .deepnote { font-size: 12px; color: var(--corr); }
+  #looksec .okmark { font-size: 12px; color: var(--data); white-space: nowrap; }
+  #looksec .fixed { margin-bottom: 4px; }
   #lookused { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
   #lookused img { display: block; max-width: 160px; max-height: 100px; border: 1px solid var(--line); border-radius: 6px; }
   #latency { color: var(--dim); font-size: 12px; }
@@ -496,11 +498,16 @@ function lookUI(e) {
   camEl("lookstat").innerHTML = (lk.on ? (lk.busy || lk.pending ? "looking…" : lk.deep ? "checking deeper…" :
       `a new picture is looked at every ${lk.look_s || 10} s at most; or ask a question`) : (lk.busy || lk.pending ? "thinking…" : "")) +
     (lk.msg ? ` <span class="msg">${esc(lk.msg)}</span>` : "");
+  const by = esc(lk.check_model || "Opus");
   list("looksec", items, it => (it.q ? `<div class="quote">${esc(it.q)}</div>` : "") +
+    (it.check === "corrected" ? `<div class="fixed"><span class="kind ${esc(it.kind)}">${esc(it.kind)}</span>` +
+      `<span class="deeptag">corrected by ${by}</span>${esc(it.opus)}</div>` : "") +
     `<span class="kind ${esc(it.kind)}">${esc(it.kind)}</span>` +
-    (it.deep ? `<span class="deeptag">${it.fixes ? "deep check: corrects the earlier answer" : "deep check"}</span>` : "") +
-    `<span class="${it.superseded ? "old" : ""}">${esc(it.text)}</span>` +
-    (it.superseded ? `<span class="deepnote"> (corrected below)</span>` : "") + `<small>${hhmm(it.ts)}</small>`,
+    (it.deep ? `<span class="deeptag">deep check</span>` : "") +
+    `<span class="${it.check === "corrected" ? "old" : ""}">${esc(it.text)}</span>` +
+    (it.check === "ok" ? `<span class="okmark"> ✓ confirmed by ${by}</span>` : "") +
+    (it.check === "pending" ? `<span class="deepnote"> checking with ${by}…</span>` : "") +
+    `<small>${hhmm(it.ts)}</small>`,
     lk.on ? "point the camera at something" : "ask something above");
   const used = lk.on ? (lk.used || []) : [];
   const key = JSON.stringify(used);
