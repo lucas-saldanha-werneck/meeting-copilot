@@ -492,7 +492,7 @@ needed. On by default when `MEETING_COPILOT_CAMERA=1` (`MEETING_COPILOT_LOOK=1` 
   about 80% of the deep passes). The fast pass returns a short `question` (the question the newest photo asks);
   the deep pass is cancelled, and its answer dropped, only when that question is no longer the same as the one
   the deep pass started for, or Look stops. No extra AI call. On the page its items come after the fast ones with a
-  "deep check" label; one that corrects a fast item marks that item struck through "(corrected below)". Without
+  "deep check" label. The fast items get the same mark as an answer to a question (see "Check mark"): "✓ confirmed by Opus" when the deep pass corrects nothing, or, when it corrects one, the deep text on top marked "corrected by Opus" and the fast text struck through below it. Without
   a key and with no settings Look is the fast model plus an Opus pass on typed questions only; to keep the old
   single-model behaviour set `MEETING_COPILOT_LOOK_FAST_MODEL=sonnet` (or your `MODEL`) and
   `MEETING_COPILOT_LOOK_DEEP_MODEL=off`. The log's `look: stages` line ends with `gate=<probability or ->/<seconds>`
@@ -543,6 +543,7 @@ list, tagged *answer*, with your question above it.
 - **Speed.** Answers come from the fast Look model (`LOOK_FAST_MODEL`, haiku). During a live meeting a `claude -p`
   waits ahead for the question (`LOOK_WARM`, 1 by default), so only the answer itself is waited for: 10 questions
   over the notes took 1.8-3.2 s each (median 2.2 s, about US$0.0003 each, 5 Dec 2026); without the spare, 3.9-5.8 s.
+  **Check mark (0.29.0).** With Look off, a question is answered by two models at the same time (`ASK_CHECK`, 1 by default; `ASK_FAST_MODEL`, `haiku`; `ASK_CHECK_MODEL`, `opus`; each has its own warm `claude`, about 180 MB of memory each when idle, measured on the server on 6 Dec 2026). The fast answer shows first, marked "checking with Opus...". The check model works the question out itself from the same notes (one notes search for both), is given the fast answer when it is ready (usually within 3 s) and says whether it is right: "✓ confirmed by Opus" next to the answer, or, when it finds a wrong fact, its own answer on top marked "corrected by Opus" and the fast one struck through below. A check that fails or takes longer than `ASK_CHECK_TIMEOUT_S` (20) leaves the fast answer unmarked. `ASK_CHECK=0`: the fast model alone. Every question appends its times, verdict and the cost of each model to `latency/<date>-ask.jsonl` in the data folder. Measured on 16 questions over the author's notes with the real models through the server (6 Dec 2026): fast answer median 2.9 s (p90 3.8 s), check done median 6.5 s (p90 8.4 s), 13 of 16 right with the fast answer alone and 13 of 16 after the check (the check agreed on 15 and corrected 1, which was right both ways; it did not fix any wrong answer in this set), about US$0.001 for the fast answer and US$0.04 for the check, per question. Run `meeting-copilot eval FILE --yes` with `"mode": "ask"` cases to measure it on your own questions.
   A cut question adds up to 4 s of waiting for its second line. The log says
   how long each one took after it was said (`ask: spoken question answered 2.4 s after it was said`; the question
   itself is not logged).

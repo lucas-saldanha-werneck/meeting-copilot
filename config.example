@@ -317,6 +317,15 @@
 # 1: one `claude` is started ahead and waits for the next Look round, so a round does
 # not wait for its start (5-8 s on a busy Mac). Each round is still a new conversation.
 #MEETING_COPILOT_LOOK_WARM=1
+
+# A question typed or spoken with Look off: the fast model answers at once and, at the same time,
+# the check model says whether that answer is right: a check mark, or its own answer on top
+# ("corrected") with the fast one struck through. ASK_CHECK=0: the fast model alone.
+#MEETING_COPILOT_ASK_CHECK=1
+#MEETING_COPILOT_ASK_FAST_MODEL=haiku
+#MEETING_COPILOT_ASK_CHECK_MODEL=opus
+# A check that takes longer than this many seconds is dropped; the fast answer stays.
+#MEETING_COPILOT_ASK_CHECK_TIMEOUT_S=20
 # Longest one Look call may take, seconds. A call takes 6-9 s on a quiet Mac; each one
 # starts a new `claude`, and on a Mac short of memory that start alone can pass 30 s.
 # When the time runs out, the page says so with the Mac's load.

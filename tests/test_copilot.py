@@ -1991,6 +1991,74 @@ class LanHttps(unittest.TestCase):
         self.assertEqual(code, 409)
         self.assertIn(b"claude command not found", body)
 
+    def ask_cascade_run(self, opus, haiku_text="Forty-two.", **settings):
+        """A question through ask_text_run with the fast and the check model faked; returns (calls, item, rows)."""
+        copilot.S.claude = "/bin/true"
+        for k, v in settings.items():
+            self.addCleanup(setattr, copilot.S, k, getattr(copilot.S, k))
+            setattr(copilot.S, k, v)
+        copilot.E.reset(None)
+        copilot.E.look_items, copilot.E.ask_busy = [], True
+        calls = []
+
+        def fake(system_prompt, message, model, **kw):
+            calls.append((model, message))
+            if model == "opus":
+                if isinstance(opus, Exception):
+                    raise opus
+                return {"structured_output": opus, "total_cost_usd": 0.03}
+            return {"structured_output": {"items": [{"kind": "answer", "text": haiku_text}]}, "total_cost_usd": 0.002}
+        notes = []
+        with unittest.mock.patch.object(copilot, "run_claude", fake), \
+                unittest.mock.patch.object(copilot, "ask_notes", lambda q: notes.append(q) or "\n\n## NOTES FOUND\n[1] n.md:1\nx"):
+            copilot.ask_text_run("What is the answer?")
+            for _ in range(100):
+                if not copilot.E.look_items or copilot.E.look_items[-1].get("check") != "pending":
+                    break
+                time.sleep(0.05)
+        self.assertEqual(len(notes), 1)                          # one notes search for both models
+        rows = []
+        for f in (copilot.S.data_dir / copilot.LATENCY_DIR).glob("*-ask.jsonl"):
+            rows += [json.loads(x) for x in f.read_text().splitlines()]
+        return calls, copilot.E.look_items[-1], rows
+
+    def test_ask_check_agrees_puts_a_check_mark(self):
+        calls, item, rows = self.ask_cascade_run({"verdict": "agree"})
+        self.assertEqual(sorted(c[0] for c in calls), ["haiku", "opus"])
+        opus_msg = next(c[1] for c in calls if c[0] == "opus")
+        self.assertIn("## FAST ANSWER\nForty-two.", opus_msg)
+        self.assertIn("## NOTES FOUND", opus_msg)
+        self.assertEqual((item["text"], item["check"]), ("Forty-two.", "ok"))
+        self.assertEqual((rows[-1]["verdict"], rows[-1]["fast_model"], rows[-1]["check_model"]), ("agree", "haiku", "opus"))
+        self.assertGreater(rows[-1]["check_cost"], rows[-1]["fast_cost"])
+        self.assertEqual(copilot.E.public()["look"]["items"][-1]["check"], "ok")
+
+    def test_ask_check_corrects_puts_the_answer_on_top(self):
+        _, item, rows = self.ask_cascade_run({"verdict": "corrected", "answer": "Forty-three."})
+        self.assertEqual((item["text"], item["check"], item["opus"]), ("Forty-two.", "corrected", "Forty-three."))
+        self.assertEqual(rows[-1]["verdict"], "corrected")
+        # a correction without text corrects nothing
+        _, item, _ = self.ask_cascade_run({"verdict": "corrected", "answer": ""})
+        self.assertEqual(item["check"], "ok")
+
+    def test_ask_check_failing_leaves_the_fast_answer_unmarked(self):
+        _, item, rows = self.ask_cascade_run(RuntimeError("opus is down"))
+        self.assertEqual((item["text"], item["check"]), ("Forty-two.", ""))
+        self.assertEqual(rows[-1]["verdict"], "failed")
+
+    def test_ask_check_can_be_turned_off(self):
+        calls, item, rows = self.ask_cascade_run({"verdict": "corrected", "answer": "x"}, ask_check=False)
+        self.assertEqual([c[0] for c in calls], ["haiku"])
+        self.assertEqual((item["text"], item["check"]), ("Forty-two.", ""))
+        self.assertEqual(rows[-1]["check_model"], "")
+
+    def test_ask_check_settings(self):
+        d = copilot.Settings({})
+        self.assertEqual((d.ask_check, d.ask_fast_model, d.ask_check_model, d.ask_check_timeout_s), (True, "haiku", "opus", 20.0))
+        o = copilot.Settings({"MEETING_COPILOT_ASK_CHECK": "0", "MEETING_COPILOT_ASK_FAST_MODEL": "sonnet",
+                              "MEETING_COPILOT_ASK_CHECK_MODEL": "fable"})
+        self.assertEqual((o.ask_check, o.ask_fast_model, o.ask_check_model), (False, "sonnet", "fable"))
+
     def test_look_needs_its_own_tap_and_no_meeting(self):
         copilot.S.claude = "/bin/true"                       # Look refuses to start without a claude command
         copilot.E.reset(None)                                # no meeting live
@@ -3899,13 +3967,20 @@ class Vision(unittest.TestCase):
         self.assertEqual(body["assets"]["img1"]["format"], "png")
         self.assertTrue(body["assets"]["img1"]["data_base64"])
         items = copilot.E.public()["look"]["items"]
-        self.assertEqual([(i["text"], bool(i.get("deep")), bool(i.get("superseded"))) for i in items],
-                         [("The answer is 4.", False, True), ("Actually it is 5, not 4.", True, False)])
-        self.assertEqual(items[1]["fixes"], "The answer is 4.")
+        # the same mark as a question's check: one item, the correction on top (opus), the fast text struck below
+        self.assertEqual([(i["text"], i.get("check"), i.get("opus")) for i in items],
+                         [("The answer is 4.", "corrected", "Actually it is 5, not 4.")])
         st = next(x for x in log.splitlines() if "look: stages" in x)
         print("EXAMPLE (gate yes):", st)
         self.assertRegex(st, r"gate=0\.95/\d+\.\d deep=run$")
         self.assertRegex(log, r"look: deep done deep=\d+\.\d first=\d+\.\d items=1 fixes=1")
+
+    def test_look_deep_agreeing_puts_a_check_mark_on_the_fast_answer(self):
+        self.jev_server(0.95)
+        self.two_pass_ai(deep_items=[])
+        self.look_two()
+        items = copilot.E.public()["look"]["items"]
+        self.assertEqual([(i["text"], i.get("check")) for i in items], [("The answer is 4.", "ok")])
 
     def test_look_gate_no_keeps_the_deep_model_out(self):
         self.jev_server(0.3)
@@ -7017,7 +7092,10 @@ class Live(unittest.TestCase):
         # the fake answers every question with a fact: right for the 2 cases with an answer, wrong for not_in_notes
         self.assertIn("accuracy: 2/3 = 66.7 %", p.stdout)
         self.assertRegex(p.stdout, r"time: median [\d.]+ s, p90 [\d.]+ s")
-        self.assertRegex(p.stdout, r"cost reported: \$0\.03\d* \(answers \$0\.0000, judge \$0\.03")
+        self.assertRegex(p.stdout, r"cost reported: \$0\.05\d* \(answers \$0\.02\d*, judge \$0\.03")
+        # the typed-question case went through the cascade: the fast answer and the fake check model's verdict
+        self.assertRegex(p.stdout, r"fast model alone: 1/1, median [\d.]+ s, p90 [\d.]+ s; final answer: 1/1, check done")
+        self.assertIn("check: agree 1, corrected 0", p.stdout)
         self.assertIn("WRONG fact-2 (doubtful)", p.stdout)
         self.assertIn("without the doubtful cases: 2/2", p.stdout)
         with open(out, encoding="utf-8") as f:
@@ -7592,7 +7670,7 @@ class SpokenQuestion(unittest.TestCase):
         with open(os.path.join(self.notes, "prices.md"), "w", encoding="utf-8") as f:
             f.write("Window cleaning contract: R$ 4.200 per month, renewed in March.\n")
         self.cfg = {"MEETING_COPILOT_DATA_DIR": os.path.join(self.t, "data"), "MEETING_COPILOT_SEARCH_DIRS": self.notes,
-                    "MEETING_COPILOT_CONFIRM_AI": "0"}
+                    "MEETING_COPILOT_CONFIRM_AI": "0", "MEETING_COPILOT_ASK_CHECK": "0"}   # one call per question
         self.use()
         self.calls = []
         patch = unittest.mock.patch.object(copilot, "run_claude", self.fake)
