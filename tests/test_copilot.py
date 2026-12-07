@@ -8472,7 +8472,8 @@ class DeepgramClient(unittest.TestCase):
                 data += c.recv(n - len(data))
             got["audio"] = bytes(x ^ mask[i % 4] for i, x in enumerate(data))
             msg = json.dumps({"type": "Results", "is_final": True, "start": 1.5, "duration": 2.0,
-                              "channel": {"alternatives": [{"transcript": "olá mundo"}]}}).encode()
+                              "channel": {"alternatives": [{"transcript": "olá mundo",
+                                                            "words": [{"speaker": 1}, {"speaker": 1}]}]}}).encode()
             c.sendall(bytes([0x81, 126]) + struct.pack(">H", len(msg)) + msg)   # a 16-bit length, as most results
             time.sleep(0.5)
             c.close()
@@ -8491,7 +8492,8 @@ class DeepgramClient(unittest.TestCase):
         finally:
             copilot.S = old
             srv.close()
-        self.assertEqual(texts[0], ("olá mundo", 101.5, 103.5, "Deepgram"))
+        self.assertEqual(texts[0], ("olá mundo", 101.5, 103.5, "Deepgram", 1))
+        self.assertIn("diarize=true", got["head"])
         self.assertEqual(got["audio"], b"webm-bytes")
         self.assertIn("Authorization: Token secret-key", got["head"])
         self.assertIn("model=nova-3", got["head"])

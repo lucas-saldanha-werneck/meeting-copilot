@@ -776,7 +776,11 @@ class Settings:
             self.silent_rounds = 5
         # SILENT_S: and only once no suggestion came for this long. Rounds run every few seconds, so 5 empty
         # rounds is half a minute: a normal pause for a copilot that speaks up every 10-60 s.
-        self.silent_s = self._num(g, "SILENT_S", 120.0)
+        try:
+            self.silent_s = max(0.0, float(g("SILENT_S", "120")))
+        except ValueError:
+            self.notices.append(f"MEETING_COPILOT_SILENT_S is not a number, using 120: {g('SILENT_S')}")
+            self.silent_s = 120.0
         self.models = []
         for m in g("MODELS", "sonnet,opus,haiku").replace(" ", ",").split(","):
             if not m:
