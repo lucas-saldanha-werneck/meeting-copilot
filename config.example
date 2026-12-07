@@ -255,6 +255,17 @@
 #MEETING_COPILOT_SAVE_FORMAT=json
 #MEETING_COPILOT_MUESLI_WAIT_S=600
 
+# When the AI is turned off, the meeting ends or the copilot exits: one merged
+# timeline file (Muesli transcript + copilot items) in the sessions folder, and a
+# "Copilot" section appended to the Muesli notes (append only; marker-guarded; put
+# back if Muesli rewrites its notes). MUESLI_CLI=off disables the notes part.
+#MEETING_COPILOT_MERGED_FILE=1
+#MEETING_COPILOT_MUESLI_CLI=/Applications/Muesli.app/Contents/MacOS/muesli-cli
+#MEETING_COPILOT_MUESLI_NOTES=1
+#MEETING_COPILOT_NOTES_HEADING=Copilot (AI suggestions during the meeting)
+#MEETING_COPILOT_NOTES_LABELS=Say this|Ask this|Corrections|Facts found
+#MEETING_COPILOT_NOTES_CHECK_S=180
+
 # 1: the AI may also look at the meeting screen. Nothing is captured until you click
 # "Share screen with AI" on the page, and each meeting asks again. Default: 0.
 # macOS asks once for the Screen Recording permission (see README, "Screen and camera").

@@ -99,6 +99,12 @@ def _expand(v: str) -> str:
     return os.path.expanduser(os.path.expandvars(v.strip()))
 
 
+def default_muesli_cli() -> str:
+    """Muesli's official command line tool, where the app puts it; empty when it is not installed."""
+    app = "/Applications/Muesli.app/Contents/MacOS/muesli-cli"
+    return app if os.access(app, os.X_OK) else (shutil.which("muesli-cli") or "")
+
+
 def data_dir_from(cfg: dict) -> Path:
     v = cfg.get("MEETING_COPILOT_DATA_DIR", "")
     return Path(_expand(v)) if v else default_data_dir()
@@ -749,6 +755,19 @@ class Settings:
         self.token = ""   # set by main() from load_token(); empty = every request is refused
         self.sessions_dir = Path(_expand(g("SESSIONS_DIR"))) if g("SESSIONS_DIR") else self.data_dir / "sessions"
         self.save_sessions = g("SAVE_SESSIONS", "1").strip().lower() not in ("0", "no", "false", "off")
+        # Merged timeline (Muesli transcript + copilot items) and the copilot section appended to Muesli's notes
+        self.merge_file = g("MERGED_FILE", "1").strip().lower() not in ("0", "no", "false", "off")
+        cli = g("MUESLI_CLI").strip()
+        self.muesli_cli = "" if cli.lower() in ("off", "0", "no", "false") else (_expand(cli) if cli else default_muesli_cli())
+        self.notes_on = bool(self.muesli_cli) and g("MUESLI_NOTES", "1").strip().lower() not in ("0", "no", "false", "off")
+        self.notes_heading = g("NOTES_HEADING", "Copilot (AI suggestions during the meeting)").strip()
+        labels = [x.strip() for x in g("NOTES_LABELS", "").split("|")]
+        self.labels = labels if len(labels) == 4 and all(labels) else ["Say this", "Ask this", "Corrections", "Facts found"]
+        try:
+            self.notes_check_s = max(30.0, float(g("NOTES_CHECK_S", "180")))
+            self.notes_days = max(1.0, float(g("NOTES_DAYS", "14")))
+        except ValueError:
+            self.notes_check_s, self.notes_days = 180.0, 14.0
         # CONFIRM_AI=1: no AI call in a meeting until you click "Turn on AI" on the page
         # (for a copilot that starts at login and should not spend AI on every recording).
         self.confirm_ai = g("CONFIRM_AI", "0").strip().lower() in ("1", "yes", "true", "on")
@@ -6437,11 +6456,13 @@ def save_session(final: bool = False) -> None:
         snap = E.public(full=True)
         mid = E.meeting["id"]
         try:
+            saved = False
             if S.save_format == "markdown":
                 with PENDING_LOCK:
                     if any(it["id"] == mid for it in PENDING):
                         return   # already saved by the other thread
                     path = write_markdown(snap, meeting_row(None, mid), None)
+                    saved = True
                     if not final:
                         PENDING.append({"id": mid, "ended": now(), "snap": snap, "path": path})
             else:
@@ -6453,6 +6474,12 @@ def save_session(final: bool = False) -> None:
                     path, n = S.sessions_dir / f"{stem}-{n}.json", n + 1
                 _write_private(path, json.dumps(snap, ensure_ascii=False, indent=1))
                 print(f"session saved to {path}", flush=True)
+                saved = True
+            if saved:   # the exit waits for it; the loop does not
+                if final:
+                    finish_meeting(mid, snap, "exit")
+                else:
+                    threading.Thread(target=finish_meeting, args=(mid, snap, "meeting ended"), daemon=True).start()
         except Exception as ex:   # never lose the loop or the exit over a save
             error(f"saving the session: {ex}")
 
@@ -6612,6 +6639,262 @@ def write_markdown(snap: dict, row: dict, muesli_md: Path | None, replaces: Path
     _write_private(path, "\n".join(out))
     print(f"session saved to {path}", flush=True)
     return path
+
+
+# ---------------------------------------------------------------- merged timeline and Muesli notes
+# When the AI is turned off, the meeting ends or the copilot exits, the copilot items of the meeting (this run's,
+# the earlier parts of a restarted meeting, and what was stored before) are kept in <data dir>/merged/<id>.json.
+# From them: (a) one merged timeline file (Muesli's transcript lines and the copilot items, by the time they
+# happened) in the sessions folder, and (b) a "Copilot" section for the Muesli meeting notes, kept in
+# <data dir>/notes/<id>.md. The section is only ever appended to Muesli's notes (never over the text you or
+# Muesli wrote) once Muesli is done with the meeting, and put back if Muesli rewrites its notes.
+
+ITEM_KINDS = ("say", "ask", "corrections", "data")
+MERGE_LOCK = threading.Lock()
+NOTES_LOCK = threading.Lock()
+NOTES_FAILED: dict[int, str] = {}   # meeting id -> the notes text a failed write started from (no blind retry)
+NOTES_MARK = "meeting-copilot"
+NOTES_LAST = [0.0]   # when the last periodic check of the Muesli notes started
+
+
+def item_text(kind: str, it: dict) -> str:
+    if kind == "corrections":
+        return f"“{it.get('quote', '')}”: {it.get('problem', '')} → {it.get('suggestion', '')}"
+    if kind == "data":
+        return str(it.get("markdown", "")).replace("\n", " ")
+    return str(it.get("text", ""))
+
+
+def _merge_dir(name: str) -> Path:
+    d = S.data_dir / name
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _disk_items(mid: int, start: datetime | None) -> list[dict]:
+    """Items from the markdown sessions of this meeting on disk (the earlier parts of a restarted meeting)."""
+    out: list[dict] = []
+    if not S.sessions_dir.is_dir() or start is None:
+        return out
+    since = start.timestamp() - 3600
+    base = {"Say this": "say", "Ask this": "ask", "Corrections": "corrections", "Facts found": "data"}
+    for f in S.sessions_dir.glob("*.md"):
+        if f.name.endswith("-merged.md"):
+            continue
+        try:
+            if f.stat().st_mtime < since:
+                continue
+            txt = f.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if not re.search(rf"^meeting_id:\s*{mid}\s*$", txt[:2000], re.M) or "kind: ai-suggestions" not in txt[:2000]:
+            continue
+        kind = None
+        for line in txt.splitlines():
+            h = re.match(r"^## (.+)$", line)
+            if h:
+                kind = base.get(h.group(1).strip())
+                continue
+            m = re.match(r"^- (\d\d):(\d\d):(\d\d) (.+)$", line)
+            if m and kind:
+                hh, mm, ss = map(int, m.groups()[:3])
+                when = start.astimezone().replace(hour=hh, minute=mm, second=ss, microsecond=0)
+                if when < start - timedelta(hours=1):
+                    when += timedelta(days=1)   # the meeting ran past midnight
+                out.append({"ts": when.timestamp(), "kind": kind, "text": m.group(4).strip()})
+    return out
+
+
+def collect_items(mid: int, snap: dict | None, start: datetime | None) -> list[dict]:
+    """Every copilot item of the meeting, oldest first, without repeats. Saved to <data dir>/merged/<id>.json."""
+    path = _merge_dir("merged") / f"{mid}.json"
+    items: list[dict] = []
+    try:
+        items += json.loads(path.read_text(encoding="utf-8")).get("items", [])
+    except (OSError, ValueError, AttributeError):
+        pass
+    for kind in ITEM_KINDS:
+        for it in (snap or {}).get(kind, []):
+            items.append({"ts": it.get("ts") or now(), "kind": kind, "text": item_text(kind, it)})
+    items += _disk_items(mid, start)
+    seen, out = set(), []
+    for it in sorted(items, key=lambda x: x["ts"]):
+        key = (it["kind"], it["text"].strip())
+        if it["text"].strip() and key not in seen:
+            seen.add(key)
+            out.append(it)
+    _write_private(path, json.dumps({"items": out}, ensure_ascii=False))
+    return out
+
+
+def notes_block(mid: int, items: list[dict]) -> str:
+    """The copilot section for the Muesli notes, between two markers (the begin marker carries a hash of the text)."""
+    body = []
+    for kind, label in zip(ITEM_KINDS, S.labels):
+        rows = [f"- {datetime.fromtimestamp(i['ts']):%H:%M} {i['text']}" for i in items if i["kind"] == kind]
+        if rows:
+            body += [f"### {label}", ""] + rows + [""]
+    text = "\n".join(body).rstrip() + "\n"
+    h = hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+    return (f"<!-- {NOTES_MARK}:begin id={mid} hash={h} -->\n## {S.notes_heading}\n\n"
+            "_AI suggestions shown during the meeting. Not facts; check the transcript._\n\n"
+            f"{text}<!-- {NOTES_MARK}:end id={mid} -->\n")
+
+
+def apply_section(old: str, block: str, mid: int) -> str | None:
+    """The notes with the copilot section in them, or None when they already have this very section.
+    Only appends, or replaces a section the copilot wrote itself (the marked one, or an older "## Copilot"
+    heading). Everything else in `old` stays byte for byte."""
+    mark = re.search(rf"<!-- {NOTES_MARK}:begin id={mid} hash=(\w+) -->.*?<!-- {NOTES_MARK}:end id={mid} -->\n?",
+                     old, re.S)
+    new_hash = re.search(r"hash=(\w+)", block).group(1)
+    if mark:
+        return None if mark.group(1) == new_hash else old[:mark.start()] + block + old[mark.end():]
+    legacy = re.search(r"^## Copilot\b.*?(?=^## |\Z)", old, re.S | re.M)
+    if legacy:
+        return old[:legacy.start()] + block + ("\n" + old[legacy.end():] if old[legacy.end():].strip() else "")
+    sep = "" if old.endswith("\n\n") or not old else ("\n" if old.endswith("\n") else "\n\n")
+    return old + sep + block
+
+
+def _cli(*args: str, text: str | None = None) -> str | None:
+    try:
+        r = subprocess.run([S.muesli_cli, *args, "--db-path", str(S.db)], input=text, capture_output=True,
+                           text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as ex:
+        error(f"Muesli notes: {ex}")
+        return None
+    if r.returncode != 0:
+        error(f"Muesli notes: {' '.join(args[:2])} failed: {(r.stderr or r.stdout).strip()[:200]}")
+        return None
+    return r.stdout
+
+
+def muesli_record(mid: int) -> dict | None:
+    out = _cli("meetings", "get", str(mid))
+    try:
+        data = json.loads(out or "")["data"]
+        return data if isinstance(data, dict) else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def notes_sync(only: int | None = None) -> None:
+    """For each recent meeting with a saved copilot section: once Muesli is done with it (status completed) and
+    its notes lack the section (or have an older one), write the section into them. Read, write, read back."""
+    if not S.notes_on or not NOTES_LOCK.acquire(blocking=False):
+        return
+    try:
+        d = S.data_dir / "notes"
+        if not d.is_dir():
+            return
+        for f in sorted(d.glob("*.md")):
+            if not f.stem.isdigit() or (only is not None and int(f.stem) != only):
+                continue
+            mid = int(f.stem)
+            try:
+                if now() - f.stat().st_mtime > S.notes_days * 86400:
+                    continue
+                block = f.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            rec = muesli_record(mid)
+            if not rec or rec.get("status") != "completed":
+                continue
+            old, manual = rec.get("formattedNotes") or "", rec.get("manualNotes") or ""
+            new = apply_section(old, block, mid)
+            if new is None or NOTES_FAILED.get(mid) == hashlib.sha1(old.encode("utf-8")).hexdigest():
+                continue
+            fresh = muesli_record(mid)   # read again right before writing: Muesli may have written meanwhile
+            if not fresh or (fresh.get("formattedNotes") or "") != old:
+                continue
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            _write_private(_merge_dir("notes") / f"backup-{mid}-{stamp}.txt", old)
+            _cli("meetings", "update-notes", str(mid), "--stdin", text=new)
+            after = muesli_record(mid) or {}
+            ok = (after.get("formattedNotes") or "") == new and (after.get("manualNotes") or "") == manual
+            keeps = new.startswith(old) or mark_replaced(old, new, mid)
+            if ok and keeps:
+                print(f"Muesli notes of meeting {mid}: copilot section written", flush=True)
+                NOTES_FAILED.pop(mid, None)
+            else:
+                NOTES_FAILED[mid] = hashlib.sha1(old.encode("utf-8")).hexdigest()
+                error(f"Muesli notes of meeting {mid}: check after the write failed (written text "
+                      f"{'differs' if (after.get('formattedNotes') or '') != new else 'ok'}, manual notes "
+                      f"{'changed' if (after.get('manualNotes') or '') != manual else 'ok'}); "
+                      f"the earlier notes are in the notes folder (backup-{mid}-{stamp}.txt)")
+    except Exception as ex:
+        error(f"Muesli notes: {ex}")
+    finally:
+        NOTES_LOCK.release()
+
+
+def mark_replaced(old: str, new: str, mid: int) -> bool:
+    """True when `new` differs from `old` only inside a section the copilot owns (its markers, or a "## Copilot" one)."""
+    pat = re.compile(rf"<!-- {NOTES_MARK}:begin id={mid} .*?<!-- {NOTES_MARK}:end id={mid} -->\n?", re.S)
+    a, b = pat.sub("\0", old, 1), pat.sub("\0", new, 1)
+    if a != old and a == b:
+        return True
+    legacy = re.compile(r"^## Copilot\b.*?(?=^## |\Z)", re.S | re.M)
+    a, b = legacy.sub("\0", old, 1), pat.sub("\0", new, 1)
+    return a != old and a.rstrip("\n") == b.rstrip("\n")
+
+
+def merged_markdown(mid: int, items: list[dict]) -> str | None:
+    con = None
+    try:
+        con = open_db(S.db)
+        row = meeting_row(con, mid)
+        start = parse_iso(row.get("start_time"))
+        if not start:
+            return None
+        lines = con.execute("SELECT speaker, start_seconds, text FROM meeting_transcript_checkpoints "
+                            "WHERE meeting_id = ? ORDER BY id", (mid,)).fetchall()
+    except sqlite3.Error as ex:
+        error(f"merged timeline: {ex}")
+        return None
+    finally:
+        if con is not None:
+            con.close()
+    events = [(start.timestamp() + (r["start_seconds"] or 0), 0, f"**{r['speaker']}:** {r['text'].strip()}")
+              for r in lines if (r["text"] or "").strip()]
+    events += [(i["ts"], 1, f"> {S.labels[ITEM_KINDS.index(i['kind'])]}: {i['text']}") for i in items]
+    events.sort(key=lambda e: (e[0], e[1]))
+    title = row.get("title") or "Meeting"
+    out = ["---", f"title: {json.dumps(title + ' (transcript + copilot)', ensure_ascii=False)}", f"meeting_id: {mid}",
+           "kind: merged-timeline", "sources: [muesli transcript, meeting-copilot items]", "---", "",
+           f"# {title} ({start.astimezone():%Y-%m-%d %H:%M})", "",
+           "Muesli's lines at the time they were said. Lines starting with > are the copilot's AI suggestions, at the "
+           "time they appeared on screen (they can come after the line they answer). Not facts.", ""]
+    for ts, kind, text in events:
+        t = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+        out.append(f"- {t} {text}" if kind == 0 else f"  {text} ({t})")
+    return "\n".join(out) + "\n"
+
+
+def finish_meeting(mid: int, snap: dict | None, why: str) -> None:
+    """The merged timeline and the notes section for this meeting (AI turned off, meeting ended, exit)."""
+    if not (S.merge_file or S.notes_on):
+        return
+    try:
+        with MERGE_LOCK:
+            row = meeting_row(None, mid)
+            items = collect_items(mid, snap, parse_iso(row.get("start_time") or (snap or {}).get("meeting", {}).get("start")))
+            if not items:
+                return
+            if S.merge_file:
+                text = merged_markdown(mid, items)
+                if text:
+                    day = local_date(row.get("start_time") or "")
+                    path = S.sessions_dir / f"{day}-{mid}-merged.md"
+                    S.sessions_dir.mkdir(parents=True, exist_ok=True)
+                    _write_private(path, text)
+                    print(f"merged timeline ({why}) saved to {path}", flush=True)
+            if S.notes_on:
+                _write_private(_merge_dir("notes") / f"{mid}.md", notes_block(mid, items))
+        notes_sync(mid)
+    except Exception as ex:   # never lose the loop or the exit over this
+        error(f"merged timeline: {ex}")
 
 
 class Queue:
@@ -6831,6 +7114,9 @@ def loop(db: Path) -> None:
                     ai_reconcile("meeting ended")
                 if PENDING:
                     flush_pending(con)
+                if S.notes_on and now() - NOTES_LAST[0] >= S.notes_check_s:   # also the first pass after start
+                    NOTES_LAST[0] = now()
+                    threading.Thread(target=notes_sync, daemon=True).start()
                 if live:
                     read_new_lines(con, live["id"])
             finally:
@@ -7860,6 +8146,7 @@ class Page(BaseHTTPRequestHandler):
             return self._json(200, {"code": code, "expires_in": left})
         stop_look = False
         mic_changed = False
+        ai_off_mid = None
         with E.lock:
             if path == "/context":
                 E.goal = str(body.get("goal", ""))[:2000]
@@ -7929,6 +8216,8 @@ class Page(BaseHTTPRequestHandler):
                 # {"on": true, "meeting": <id shown on the page> | null (= the next meeting)}
                 mid = body.get("meeting")
                 if body.get("on") is not True:
+                    if E.meeting and E.ai_allowed():
+                        ai_off_mid = E.meeting["id"]   # the merged timeline and notes section so far (after the lock)
                     E.ai_for = None
                     if S.confirm_ai:   # no frame would be kept any more: the camera goes off with the AI
                         E.camera_for = None
@@ -7945,6 +8234,9 @@ class Page(BaseHTTPRequestHandler):
             CHANGES.bump()   # the page on the Mac opens or lets go of the microphone at once
         if stop_look:
             look_stop("the meeting camera was turned on")
+        if ai_off_mid is not None:
+            threading.Thread(target=finish_meeting, args=(ai_off_mid, E.public(full=True), "AI turned off"),
+                             daemon=True).start()
         if path == "/ai":   # start (warm up) or close the kept-open AI process now, not at the next poll
             threading.Thread(target=ai_reconcile, args=("Turn on AI clicked" if body.get("on") is True
                                                          else "AI turned off",), daemon=True).start()
