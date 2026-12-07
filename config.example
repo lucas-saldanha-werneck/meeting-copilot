@@ -215,6 +215,14 @@
 # 1 (default): the search program stays running on the server between rounds (started ahead during a meeting),
 # so a search is one round trip on the open connection (about 0.4 s less). 0: one ssh call per search.
 #MEETING_COPILOT_FACT_SERVER=1
+# 1: a typed question's notes search is hybrid: the server's text search plus the semantic
+# search service there (tools/remote/semantic), fused by rank, with whole chunks of notes
+# sent to the AI. Needs the remote search above and the service running. Off by default.
+# When the service is down or slower than SEMANTIC_TIMEOUT_S, the text search alone is used.
+#MEETING_COPILOT_SEMANTIC=0
+# The service's unix socket, as the server's python3 (REMOTE_PYTHON) sees it.
+#MEETING_COPILOT_SEMANTIC_SOCKET=/semantic/semantic.sock
+#MEETING_COPILOT_SEMANTIC_TIMEOUT_S=1
 # The command that starts python3 there (it gets the search program on stdin, so
 # docker exec needs -i; ripgrep must be on its PATH). Empty: REMOTE with its last
 # word (claude or /path/claude) made plain python3, found on that machine's PATH

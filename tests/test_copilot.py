@@ -4976,6 +4976,40 @@ class FactSearchRemote(unittest.TestCase):
         self.assertEqual([s["path"] for s in found], ["raw/only-there.md"])
         self.assertNotIn("recent", info)
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs unix sockets")
+    def test_ask_notes_hybrid_with_the_semantic_service_and_without_it(self):
+        self.script(self.rg, f'exec "{copilot.find_rg() or "false"}" "$@"')
+        if not copilot.find_rg():
+            self.skipTest("ripgrep is not installed here")
+        fake = FakeSemantic(chunk_answer({"acme.md": (7, 1, 5, "# ACME\nCustomer since 2024.\n- ACME tax ID: "
+                                                      "12.345.678/0001-90 (Receita)\nOwner: Ana")},
+                                         [("garden-fee.md", 9, 2, 3, "Gardener fee: R$ 300 a month")],
+                                         os.path.join(self.server, "wiki")))
+        self.addCleanup(fake.stop)
+        s = self.settings(SEMANTIC="1", SEMANTIC_SOCKET=fake.path)
+        self.assertTrue(s.semantic)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            block = copilot.ask_notes("What is the tax ID of ACME?")
+        self.assertIn("[1] wiki/acme.md:1-5\n# ACME\nCustomer since 2024.", block)   # the whole chunk, first
+        self.assertIn("wiki/garden-fee.md:2-3\nGardener fee: R$ 300 a month", block)  # found by meaning only
+        self.assertEqual(fake.requests[-1]["q"], "What is the tax ID of ACME?")
+        self.assertTrue(fake.requests[-1]["lines"][0][0].startswith(self.server))   # the server's paths
+        self.assertEqual(self.calls(), 1)                                           # one call there
+        # the service is down: the same question, words only (lines as before), one log line
+        fake.stop()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            block = copilot.ask_notes("What is the tax ID of ACME?")
+        self.assertIn("wiki/acme.md:4\n", block)
+        self.assertNotIn("garden-fee", block)
+        self.assertIn("semantic search off this round", out.getvalue())
+        # off by default, and only with the remote search
+        self.assertFalse(self.settings().semantic)
+        s = self.settings(SEMANTIC="1", FACT_SEARCH="local")
+        self.assertFalse(s.semantic)
+        self.assertTrue(any("SEMANTIC=1 needs the remote text search" in n for n in s.notices))
+
     def test_no_recent_search_when_the_server_fails(self):
         # the whole search runs here then; the recent files are not counted twice
         with open(os.path.join(self.notes, "raw", "fresh.md"), "w", encoding="utf-8") as f:
@@ -5224,6 +5258,134 @@ class FactSearchRemote(unittest.TestCase):
         self.settings()
         self.assertIn("search=0.40s/3/remote", copilot.fact_log({"search_s": 0.4, "found": 3,
                                                                  "search_where": "remote"}))
+
+
+class FakeSemantic:
+    """A stand-in for tools/remote/semantic/semantic_server.py: a unix socket that answers each JSON line with
+    answer(request), after delay seconds; the requests are kept."""
+
+    def __init__(self, answer, delay=0.0):
+        import socketserver
+        self.dir = tempfile.mkdtemp(dir="/tmp" if os.path.isdir("/tmp") else None)   # short: macOS caps the path
+        self.path = os.path.join(self.dir, "s.sock")
+        self.requests = []
+        me = self
+
+        class H(socketserver.StreamRequestHandler):
+            def handle(self):
+                for raw in self.rfile:
+                    req = json.loads(raw)
+                    me.requests.append(req)
+                    time.sleep(delay)
+                    self.wfile.write(json.dumps(answer(req)).encode() + b"\n")
+
+        class Srv(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+        self.srv = Srv(self.path, H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def chunk_answer(chunks, sem, base):
+    """A FakeSemantic answer: each line found maps to the chunk of its file that covers it (chunks:
+    {file name: (id, lo, hi, text)}); sem: the chunks by meaning, as (file name, id, lo, hi, text), in the
+    folder base."""
+    def answer(req):
+        lines = []
+        for path, line, _ in req["lines"]:
+            c = chunks.get(os.path.basename(path))
+            ok = c and c[1] <= line <= c[2] and path not in req.get("exclude", [])
+            lines.append({"id": c[0], "path": path, "lo": c[1], "hi": c[2], "text": c[3]} if ok else None)
+        return {"sem": [{"id": i, "path": os.path.join(base, f), "lo": lo, "hi": hi, "text": t}
+                        for f, i, lo, hi, t in sem], "lines": lines}
+    return answer
+
+
+class HybridSearch(unittest.TestCase):
+    """MEETING_COPILOT_SEMANTIC: factrank.fuse and the semantic service call in remote_search."""
+
+    def test_fuse_is_reciprocal_rank_fusion_of_chunks(self):
+        fr = copilot.factrank
+        kw = [{"path": "/n/wiki/a.md", "line": 4, "text": "a4", "context": "a3\na4\na5"},
+              {"path": "/n/wiki/a.md", "line": 5, "text": "a5", "context": "a4\na5"},
+              {"path": "/n/raw/x.json", "line": 1, "text": "x1", "context": "x1\nx2"}]
+        c1 = {"id": 1, "path": "/n/wiki/a.md", "lo": 1, "hi": 6, "text": "whole a"}
+        c2 = {"id": 2, "path": "/n/wiki/b.md", "lo": 3, "hi": 3, "text": "whole b"}
+        out = fr.fuse(kw, [c1, c1, None], [c2, c1], 10)
+        # c1: words 1st, meaning 2nd; c2: meaning 1st; x.json: words 2nd (a.md's 2nd line is the same chunk)
+        self.assertEqual([(o["text"], o["kw"], o["sem"]) for o in out],
+                         [("whole a", 1, 2), ("whole b", 0, 1), ("x1\nx2", 2, 0)])
+        self.assertAlmostEqual(out[0]["score"], 1 / 61 + 1 / 62, places=5)
+        self.assertEqual((out[2]["lo"], out[2]["hi"]), (1, 1))
+        self.assertEqual(len(fr.fuse(kw, [c1, c1, None], [c2, c1], 2)), 2)
+        self.assertEqual([o["text"] for o in fr.fuse(kw, [], [], 10)], ["a3\na4\na5", "a4\na5", "x1\nx2"])
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and shutil.which("rg"), "needs unix sockets and ripgrep")
+    def test_remote_search_fuses_the_service_answer_and_falls_back_without_it(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        notes = fact_notes(os.path.realpath(tmp.name))
+        with open(os.path.join(notes, "wiki", "garden.md"), "w", encoding="utf-8") as f:
+            f.write("Gardener: R$ 300 a month\n")
+        dirs = [os.path.join(notes, "wiki"), os.path.join(notes, "raw")]
+        fake = FakeSemantic(chunk_answer({"acme.md": (7, 1, 5, "WHOLE ACME CHUNK")},
+                                         [("garden.md", 9, 1, 1, "Gardener: R$ 300 a month")], dirs[0]))
+        self.addCleanup(fake.stop)
+        req = {"terms": ["tax", "acme"], "dirs": dirs, "skip": ["*.mbox", "*.gz"], "n": 3,
+               "semantic": {"socket": fake.path, "q": "ACME tax ID?", "timeout": 1.0}}
+        out = copilot.factrank.remote_search(req)
+        texts = [f["text"] for f in out["fused"]]
+        self.assertEqual(texts[0], "WHOLE ACME CHUNK")             # in both lists: first, delivered whole
+        self.assertIn("Gardener: R$ 300 a month", texts)           # found only by meaning
+        self.assertLessEqual(len(out["fused"]), 3 * copilot.factrank.POOL)
+        self.assertNotIn("semantic_error", out)
+        sent = fake.requests[-1]
+        self.assertEqual((sent["q"], sent["k"], sent["skip"]), ("ACME tax ID?", 50, ["*.mbox", "*.gz"]))
+        self.assertTrue(sent["lines"])
+        self.assertTrue(out["hits"])                                # the words-only answer is still there
+        # no service: the text search alone, and why
+        fake.stop()
+        out = copilot.factrank.remote_search(req)
+        self.assertNotIn("fused", out)
+        self.assertIn("semantic_error", out)
+        self.assertTrue(out["hits"])
+        # a slow service: cut at the timeout
+        slow = FakeSemantic(lambda r: {"sem": [], "lines": []}, delay=2.0)
+        self.addCleanup(slow.stop)
+        t = time.monotonic()
+        out = copilot.factrank.remote_search({**req, "semantic": {"socket": slow.path, "q": "x", "timeout": 0.3}})
+        self.assertLess(time.monotonic() - t, 1.5)
+        self.assertIn("semantic_error", out)
+        self.assertTrue(out["hits"])
+        # an error answer
+        bad = FakeSemantic(lambda r: {"error": "boom"})
+        self.addCleanup(bad.stop)
+        out = copilot.factrank.remote_search({**req, "semantic": {"socket": bad.path, "q": "x", "timeout": 1}})
+        self.assertIn("boom", out["semantic_error"])
+
+    def test_semantic_server_chunks_like_the_measured_index(self):
+        sys.path.insert(0, os.path.join(ROOT, "tools", "remote", "semantic"))
+        try:
+            import semantic_server as ss
+        finally:
+            sys.path.pop(0)
+        text = ("# Title\n" + "\n".join(f"line {i} " + "x" * 90 for i in range(8)) + "\n\n## Sub\nshort\n"
+                + "y" * 1500 + "\n").encode()
+        out = ss.chunk_text(text, "page")
+        self.assertEqual(out[0][:2], (1, 7))                        # lines until ~500 characters
+        self.assertTrue(out[0][3].startswith("page > Title\n# Title"))
+        self.assertEqual([c[:2] for c in out if "short" in c[2]], [(11, 12)])   # a heading starts a chunk
+        windows = [c for c in out if c[2].startswith("y")]
+        self.assertEqual(len(windows), 4)                           # a 1500-character line: 500-character windows
+        self.assertTrue(all(c[:2] == (13, 13) and len(c[2]) <= 500 for c in windows))
+        self.assertEqual(ss.chunk_text(b"\0binary", "b"), [])
+        self.assertTrue(ss.skipped("/n/raw/mail/x.mbox", ["*.mbox"]))
+        self.assertTrue(ss.skipped("/n/raw/.git/x", [".git"]))
+        self.assertFalse(ss.skipped("/n/wiki/a.md", ["*.mbox"]))
 
 
 @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
