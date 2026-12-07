@@ -763,6 +763,8 @@ class Settings:
         self.notes_heading = g("NOTES_HEADING", "Copilot (AI suggestions during the meeting)").strip()
         labels = [x.strip() for x in g("NOTES_LABELS", "").split("|")]
         self.labels = labels if len(labels) == 4 and all(labels) else ["Say this", "Ask this", "Corrections", "Facts found"]
+        self.notes_summary = g("NOTES_SUMMARY", "1").strip().lower() not in ("0", "no", "false", "off")
+        self.notes_summary_model = g("NOTES_SUMMARY_MODEL", "")   # empty: the fast ask model
         try:
             self.notes_check_s = max(30.0, float(g("NOTES_CHECK_S", "180")))
             self.notes_days = max(1.0, float(g("NOTES_DAYS", "14")))
@@ -6727,7 +6729,51 @@ def collect_items(mid: int, snap: dict | None, start: datetime | None) -> list[d
     return out
 
 
-def notes_block(mid: int, items: list[dict]) -> str:
+SUMMARY_PROMPT = (
+    "You write a short summary of what an AI meeting copilot did in one meeting. You get the copilot's items "
+    "(say / ask / corrections / facts found, with the time) and a small slice of the transcript for context. "
+    "Write 3 to 5 bullet points, one short sentence each: what the copilot helped with, the most useful "
+    "suggestions, the corrections and facts found, and anything still open (for example a date or a time that "
+    "was left to define). Use only what is in the items and the slice; do not invent. {language} "
+    "Answer with the bullets in the 'bullets' field, without the leading dash.")
+SCHEMA_SUMMARY = {"type": "object", "properties": {"bullets": {"type": "array", "items": {"type": "string"}}},
+                  "required": ["bullets"]}
+
+
+def items_summary(mid: int, items: list[dict], transcript: str = "") -> str:
+    """3-5 AI-written bullets about the items, kept in <data dir>/merged/<id>-summary.json for the same items
+    (so a re-add after a Muesli rewrite does not call the AI again). "" when the AI is off or the call fails:
+    the section is then written without it."""
+    if not S.notes_summary or not S.claude:
+        return ""
+    key = hashlib.sha1(json.dumps(items, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    path = _merge_dir("merged") / f"{mid}-summary.json"
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if d.get("key") == key and d.get("text"):
+            return d["text"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    kinds = dict(zip(ITEM_KINDS, S.labels))
+    msg = "## COPILOT ITEMS\n" + "\n".join(
+        f"- {datetime.fromtimestamp(i['ts']):%H:%M} [{kinds[i['kind']]}] {i['text']}" for i in items)[:12000]
+    if transcript:
+        msg += "\n\n## TRANSCRIPT SLICE (context only)\n" + transcript[-3000:]
+    try:
+        prompt = SUMMARY_PROMPT.format(language=language_text() or "Use the language of the items.")
+        out = run_claude(prompt, msg, S.notes_summary_model or S.ask_fast_model, schema=SCHEMA_SUMMARY,
+                         timeout=45, max_turns=2)
+        bullets = [re.sub(r"^[-*\s]+", "", str(b)).strip() for b in structured(out).get("bullets", [])]
+        text = "\n".join(f"- {b}" for b in bullets if b)[:2000]
+    except Exception as ex:   # never block or lose the section over the summary
+        error(f"notes summary: {ex}")
+        return ""
+    if text:
+        _write_private(path, json.dumps({"key": key, "text": text}, ensure_ascii=False))
+    return text
+
+
+def notes_block(mid: int, items: list[dict], summary: str = "") -> str:
     """The copilot section for the Muesli notes, between two markers (the begin marker carries a hash of the text)."""
     body = []
     for kind, label in zip(ITEM_KINDS, S.labels):
@@ -6735,6 +6781,8 @@ def notes_block(mid: int, items: list[dict]) -> str:
         if rows:
             body += [f"### {label}", ""] + rows + [""]
     text = "\n".join(body).rstrip() + "\n"
+    if summary:
+        text = f"{summary.rstrip()}\n\n_Summary written by AI from the items below._\n\n{text}"
     h = hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
     return (f"<!-- {NOTES_MARK}:begin id={mid} hash={h} -->\n## {S.notes_heading}\n\n"
             "_AI suggestions shown during the meeting. Not facts; check the transcript._\n\n"
@@ -6872,6 +6920,20 @@ def merged_markdown(mid: int, items: list[dict]) -> str | None:
     return "\n".join(out) + "\n"
 
 
+def transcript_tail(mid: int, n: int = 30) -> str:
+    con = None
+    try:
+        con = open_db(S.db)
+        rows = con.execute("SELECT speaker, text FROM meeting_transcript_checkpoints WHERE meeting_id = ? "
+                           "ORDER BY id DESC LIMIT ?", (mid, n)).fetchall()
+        return "\n".join(f"{r['speaker']}: {(r['text'] or '').strip()}" for r in reversed(rows))
+    except sqlite3.Error:
+        return ""
+    finally:
+        if con is not None:
+            con.close()
+
+
 def finish_meeting(mid: int, snap: dict | None, why: str) -> None:
     """The merged timeline and the notes section for this meeting (AI turned off, meeting ended, exit)."""
     if not (S.merge_file or S.notes_on):
@@ -6891,7 +6953,8 @@ def finish_meeting(mid: int, snap: dict | None, why: str) -> None:
                     _write_private(path, text)
                     print(f"merged timeline ({why}) saved to {path}", flush=True)
             if S.notes_on:
-                _write_private(_merge_dir("notes") / f"{mid}.md", notes_block(mid, items))
+                _write_private(_merge_dir("notes") / f"{mid}.md",
+                               notes_block(mid, items, items_summary(mid, items, transcript_tail(mid))))
         notes_sync(mid)
     except Exception as ex:   # never lose the loop or the exit over this
         error(f"merged timeline: {ex}")

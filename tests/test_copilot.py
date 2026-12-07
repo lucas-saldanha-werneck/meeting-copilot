@@ -8343,6 +8343,7 @@ class OwnTranscription(unittest.TestCase):
         self.assertEqual(self.own.public()["status"], "Waiting for a Muesli meeting")
 
 
+@unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
 class MuesliNotesSection(unittest.TestCase):
     """The copilot section in the Muesli notes: append only, marked, put back after a rewrite. A fake
     `muesli-cli` keeps one meeting in a JSON file."""

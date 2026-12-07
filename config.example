@@ -265,6 +265,10 @@
 #MEETING_COPILOT_NOTES_HEADING=Copilot (AI suggestions during the meeting)
 #MEETING_COPILOT_NOTES_LABELS=Say this|Ask this|Corrections|Facts found
 #MEETING_COPILOT_NOTES_CHECK_S=180
+#MEETING_COPILOT_NOTES_DAYS=14
+# 3-5 AI bullets at the start of the section (fast model, or NOTES_SUMMARY_MODEL); 0: none
+#MEETING_COPILOT_NOTES_SUMMARY=1
+#MEETING_COPILOT_NOTES_SUMMARY_MODEL=
 
 # 1: the AI may also look at the meeting screen. Nothing is captured until you click
 # "Share screen with AI" on the page, and each meeting asks again. Default: 0.
