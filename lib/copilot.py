@@ -3601,13 +3601,15 @@ def _remote_ranked(terms: list[str], weights: list[float] | None, n: int, dirs: 
         arg = json.dumps(req, separators=(",", ":"))
         print(f"{clock(now())} data: {len(ex)} recent files are too many to leave out of the remote search; "
               "their lines may count twice this round", flush=True)
-    served = FACT_SERVER.ask(req, S.fact_search_remote_s) if S.fact_server else None
+    # the server asks the semantic service after ripgrep: its time limit comes on top of the text search's
+    wait = S.fact_search_remote_s + (S.semantic_timeout_s if semantic else 0.0)
+    served = FACT_SERVER.ask(req, wait) if S.fact_server else None
     if served is not None:
         out, nbytes = served, int(served.pop("_bytes", 0))
         p = None
     else:
         args = remote_command(["-I", "-", arg], base=S.remote_python)
-        p = subprocess.run(args, input=factrank_source(), capture_output=True, timeout=S.fact_search_remote_s)
+        p = subprocess.run(args, input=factrank_source(), capture_output=True, timeout=wait)
         if p.returncode != 0:      # ssh failed (255); no python3 there (127); the search failed there (3)
             raise RuntimeError(f"exit {p.returncode}: " + p.stderr.decode("utf-8", "replace").strip()[-150:])
         out, nbytes = None, len(p.stdout)
@@ -3716,6 +3718,8 @@ def _search_hits(terms: list[str], dirs: list[Path], skip: list[str], rg: str | 
                 mine = set(files)
                 # the server left these files out; any line of them it still sent (an older copy) goes
                 ranked["hits"] = [h for h in ranked["hits"] if h["path"] not in mine]
+                if ranked.get("fused") is not None:      # the same for the hybrid search's items
+                    ranked["fused"] = [it for it in ranked["fused"] if it["path"] not in mine]
                 if "hits" in recent:
                     hits = list(recent["hits"])
                 elif files:

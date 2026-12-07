@@ -676,8 +676,14 @@ in the notes" both ways. The sets are small (16 and 29 questions): read the numb
 **On the server:** `tools/remote/docker-compose.yml` has the service under the `semantic` profile:
 
 ```
+mkdir -p semantic-run semantic-data && chown 1000:1000 semantic-run semantic-data
 SEMANTIC_ROOTS=/notes/wiki docker compose --profile semantic up -d --build
 ```
+
+(Make the two folders first: docker would make them owned by root, and the service, user 1000, could not write
+its index or socket.) While a refresh embeds many changed files, a question may wait for the model longer than
+`SEMANTIC_TIMEOUT_S` and use the text search alone for that round. A line whose file changed since the last
+refresh (its lines moved) is sent as found, not as the index's old chunk.
 
 It runs as the same user as `copilot-ai` (which mounts its socket folder read-only), with its own memory cap
 (`SEMANTIC_MEM_LIMIT`, 700m) and one CPU. `SEMANTIC_ROOTS` lists the folders to embed, as the container sees

@@ -90,6 +90,10 @@ def roots() -> list[str]:
     return [r.rstrip("/") for r in env("SEMANTIC_ROOTS", "").split(":") if r.strip()]
 
 
+def nfc(text: str) -> str:
+    return text if text.isascii() else unicodedata.normalize("NFC", text)
+
+
 def fold(text: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(ch))
 
@@ -246,7 +250,7 @@ class Index:
         self.paths, self.pid, self.lo, self.hi = paths, pid, lo, hi
         self.texts, self.manifest = texts, manifest
         self.emb = emb.astype(np.float32)
-        self.by_path = {p: i for i, p in enumerate(paths)}
+        self.by_path = {nfc(p): i for i, p in enumerate(paths)}   # the text search sends NFC paths
         self.file_chunks: dict[int, list[int]] = {}
         for j, p in enumerate(pid.tolist()):
             self.file_chunks.setdefault(p, []).append(j)
@@ -304,45 +308,52 @@ class Index:
         return {"id": int(j), "path": self.paths[int(self.pid[j])], "lo": int(self.lo[j]), "hi": int(self.hi[j]),
                 "text": self.texts[j]}
 
-    def mask(self, skip: list[str], exclude: list[str]):
-        """True for chunks of skipped or excluded files."""
+    def mask(self, skip: list[str], exclude: list[str], dirs: list[str] | None = None):
+        """True for chunks of skipped or excluded files, and of files outside dirs (when given)."""
         import numpy as np
-        key = tuple(skip)
+        dirs = [d.rstrip("/") + "/" for d in dirs or []]
+        key = (tuple(skip), tuple(dirs))
         if key not in self._skip:
             if len(self._skip) > 32:
                 self._skip.clear()
-            bad = np.array([skipped(p, skip) for p in self.paths], dtype=bool)
+            bad = np.array([skipped(p, skip) or bool(dirs and not any(nfc(p).startswith(nfc(d)) for d in dirs))
+                            for p in self.paths], dtype=bool)
             self._skip[key] = bad
         bad = self._skip[key]
         if exclude:
             bad = bad.copy()
             for p in exclude:
-                i = self.by_path.get(p)
+                i = self.by_path.get(nfc(p))
                 if i is not None:
                     bad[i] = True
         return bad[self.pid] if len(self.pid) else np.zeros(0, bool)
 
-    def nearest(self, qv, k: int, skip: list[str], exclude: list[str]) -> list[int]:
+    def nearest(self, qv, k: int, skip: list[str], exclude: list[str], dirs: list[str] | None = None) -> list[int]:
         import numpy as np
         if not len(self.pid):
             return []
         s = self.emb @ qv
-        s[self.mask(skip, exclude)] = -9.0
+        s[self.mask(skip, exclude, dirs)] = -9.0
         k = min(k, len(s))
         top = np.argpartition(-s, k - 1)[:k]
         return [int(j) for j in top[np.argsort(-s[top])] if s[j] > -9.0]
 
     def line_chunk(self, path: str, line: int, text: str) -> int | None:
         """The chunk holding this line of this file; of the windows of a long line, the one sharing the most
-        words with the text found."""
-        p = self.by_path.get(path)
+        words with the text found. None when that chunk does not hold most of the line's words: the file changed
+        since the index was refreshed (its lines moved), so the line is sent as found, not a stale chunk."""
+        p = self.by_path.get(nfc(path))
         if p is None:
             return None
         cands = [j for j in self.file_chunks.get(p, []) if self.lo[j] <= line <= self.hi[j]]
-        if len(cands) <= 1:
-            return cands[0] if cands else None
-        words = set(fold(text).split())
-        return max(cands, key=lambda j: len(words & set(fold(self.texts[j]).split())))
+        if not cands:
+            return None
+        words = {w for w in re.findall(r"\w+", fold(text)) if len(w) > 2}
+
+        def shared(j: int) -> int:
+            return len(words & set(re.findall(r"\w+", fold(self.texts[j]))))
+        best = max(cands, key=shared)
+        return best if not words or shared(best) * 10 >= len(words) * 6 else None
 
 
 def refresh(old, e5, dirs: list[str], batch: int | None = None):
@@ -413,8 +424,9 @@ class State:
         k = max(1, min(int(req.get("k") or 50), 200))
         skip = [str(g) for g in req.get("skip") or []]
         exclude = [str(p) for p in req.get("exclude") or []]
-        sem = [ix.chunk(j) for j in ix.nearest(self.e5.query(q), k, skip, exclude)] if q else []
-        bad = set(exclude)
+        dirs = [str(d) for d in req.get("dirs") or []]
+        sem = [ix.chunk(j) for j in ix.nearest(self.e5.query(q), k, skip, exclude, dirs)] if q else []
+        bad = {nfc(p) for p in exclude}
         lines = []
         for item in req.get("lines") or []:
             try:
@@ -422,7 +434,7 @@ class State:
             except (IndexError, TypeError, ValueError):
                 lines.append(None)
                 continue
-            j = None if path in bad or skipped(path, skip) else ix.line_chunk(path, line, text)
+            j = None if nfc(path) in bad or skipped(path, skip) else ix.line_chunk(path, line, text)
             lines.append(ix.chunk(j) if j is not None else None)
         return {"sem": sem, "lines": lines, "ms": round((time.monotonic() - t0) * 1000, 1)}
 
@@ -444,6 +456,16 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
+def save(index) -> None:
+    """Writes the index; a failure (a data folder this user cannot write) is logged, the service keeps it in
+    memory and goes on."""
+    try:
+        index.save()
+    except OSError as ex:
+        log(f"could not write the index to {INDEX_DIR} ({ex}): kept in memory only; is the folder owned by this "
+            "user?")
+
+
 def refresher(state: State, dirs: list[str], every: float) -> None:
     while True:
         time.sleep(every)
@@ -451,7 +473,7 @@ def refresher(state: State, dirs: list[str], every: float) -> None:
             idx, st = refresh(state.index, state.e5, dirs)
             if st["changed"]:
                 state.index, state.built = idx, time.time()     # one assignment: requests see old or new
-                idx.save()
+                save(idx)
             log(f"refresh: {json.dumps(st)} rss {rss_mb()} MB")
         except Exception as ex:                    # keep serving the old index
             log(f"refresh failed: {type(ex).__name__}: {ex}")
@@ -474,7 +496,7 @@ def serve() -> int:
     if not len(index.texts):                       # first start: build before serving
         index, st = refresh(index, e5, dirs)
         state.index = index
-        index.save()
+        save(index)
         log(f"built: {json.dumps(st)} rss {rss_mb()} MB")
     every = float(env("SEMANTIC_REFRESH_S", "300"))
     if every > 0:

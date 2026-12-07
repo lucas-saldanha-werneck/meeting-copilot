@@ -29,7 +29,8 @@ services:
     # networks: [the-mcp-network]
 
   # Optional: the semantic notes search (MEETING_COPILOT_SEMANTIC=1, "Hybrid notes search" in the README).
-  # Start it with: docker compose --profile semantic up -d --build
+  # Start it with: mkdir -p semantic-run semantic-data && chown 1000:1000 semantic-run semantic-data
+  #                docker compose --profile semantic up -d --build
   copilot-semantic:
     profiles: [semantic]
     build: ./semantic

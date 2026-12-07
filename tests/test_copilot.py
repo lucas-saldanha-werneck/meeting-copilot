@@ -5387,6 +5387,29 @@ class HybridSearch(unittest.TestCase):
         self.assertTrue(ss.skipped("/n/raw/.git/x", [".git"]))
         self.assertFalse(ss.skipped("/n/wiki/a.md", ["*.mbox"]))
 
+    def test_semantic_server_index_lookups(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy is not installed here (the service's own container has it)")
+        sys.path.insert(0, os.path.join(ROOT, "tools", "remote", "semantic"))
+        try:
+            import semantic_server as ss
+        finally:
+            sys.path.pop(0)
+        paths = ["/n/wiki/acme.md", "/n/arch/old.md", "/n/wiki/reuni\u0303o.md"]   # the last one NFD
+        texts = ["ACME tax ID: 12.345 (Receita)\nOwner: Ana", "ACME old archive line", "pauta da reunião"]
+        emb = np.eye(3, ss.DIM, dtype=np.float32)
+        ix = ss.Index(paths, np.array([0, 1, 2], np.int32), np.array([1, 1, 1], np.int32),
+                      np.array([2, 1, 1], np.int32), texts, emb, {})
+        self.assertEqual(ix.line_chunk("/n/wiki/acme.md", 1, "ACME tax ID: 12.345 (Receita)"), 0)
+        self.assertIsNone(ix.line_chunk("/n/wiki/acme.md", 2, "Garden fee changed again this week"))  # moved lines
+        self.assertIsNone(ix.line_chunk("/n/wiki/acme.md", 9, "ACME tax"))
+        q = emb[0] + emb[1] + emb[2]
+        self.assertEqual(sorted(ix.nearest(q, 3, [], [])), [0, 1, 2])
+        self.assertEqual(sorted(ix.nearest(q, 3, [], [], ["/n/wiki"])), [0, 2])           # only the folders asked
+        self.assertEqual(ix.nearest(q, 3, [], ["/n/wiki/reunião.md"], ["/n/wiki"]), [0])   # NFC exclude, NFD name
+
 
 @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
 class FactFast(unittest.TestCase):

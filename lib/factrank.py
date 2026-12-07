@@ -354,7 +354,7 @@ def remote_search(req: dict) -> dict:
         t1 = time.monotonic()
         try:
             got = semantic_ask(str(sem_req["socket"]), {
-                "q": str(sem_req.get("q") or ""), "k": SEM_K, "skip": req.get("skip") or [],
+                "q": str(sem_req.get("q") or ""), "k": SEM_K, "skip": req.get("skip") or [], "dirs": dirs,
                 "exclude": sorted(skip_files), "lines": [[c["path"], c["line"], c["text"]] for c in best]},
                 float(sem_req.get("timeout") or 1.0))
             out["fused"] = fuse(best, list(got.get("lines") or []), list(got.get("sem") or []), want)
