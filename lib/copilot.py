@@ -3828,7 +3828,7 @@ def _rank_found(terms: list[str], dirs: list[Path], hits: list[tuple[str, int, s
 
 class Semantic:
     """The last failure of the semantic part of the hybrid search (logged at most once a minute)."""
-    err_at = 0.0
+    err_at = float("-inf")       # (not 0.0: a fresh machine's monotonic clock can be under 60 s)
 
 
 def hybrid_search(q: str, terms: list[str], dirs: list[Path], skip: list[str], n: int = 10,
