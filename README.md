@@ -673,6 +673,15 @@ ask prompt): the text search made Haiku state an answer 0 times in 63, the hybri
 question where the whole chunk put a nearby number next to the question's word; the other 20 were answered "not
 in the notes" both ways. The sets are small (16 and 29 questions): read the numbers as a direction.
 
+Since 0.33.0 the ask prompt (fast and check model) says that a note line answers only when it states the very
+thing asked (the same person or item AND the same attribute), and that a nearby value is not the answer.
+Measured 07/12/2026 with Haiku alone, hybrid search, 3 runs: on the 21 questions above, 3 stated answers in 63
+before, 1 in 63 after (a garbled transcript line, not a note); on the 29 questions in the notes, 81 of 87 right
+both ways. Then once, through the whole cascade (Haiku, blind Sonnet check, judge), on sets not used to tune:
+40 new questions whose answer is not in the notes (near real topics, so the search returns look-alike lines),
+0 stated answers with the text search and the old prompt, 0 with the hybrid and the new prompt; the 16 questions
+of the 42-question set that are in the notes, 11 right before, 16 after, none lost.
+
 **On the server:** `tools/remote/docker-compose.yml` has the service under the `semantic` profile:
 
 ```
