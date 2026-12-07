@@ -6789,6 +6789,18 @@ def notes_block(mid: int, items: list[dict], summary: str = "") -> str:
             f"{text}<!-- {NOTES_MARK}:end id={mid} -->\n")
 
 
+def legacy_span(old: str) -> tuple[int, int] | None:
+    """An older "## Copilot (...)" section made of list lines, sub-headings and notes only (the shape the
+    copilot writes); one with any other line in it (text a person typed) is left alone."""
+    m = re.search(r"^## Copilot \(.*?(?=^## |\Z)", old, re.S | re.M)
+    if not m:
+        return None
+    for line in m.group(0).splitlines()[1:]:
+        if line.strip() and not re.match(r"^(\s*[-*>_]|#{3,} |<!--)", line):
+            return None
+    return m.start(), m.end()
+
+
 def apply_section(old: str, block: str, mid: int) -> str | None:
     """The notes with the copilot section in them, or None when they already have this very section.
     Only appends, or replaces a section the copilot wrote itself (the marked one, or an older "## Copilot"
@@ -6798,9 +6810,9 @@ def apply_section(old: str, block: str, mid: int) -> str | None:
     new_hash = re.search(r"hash=(\w+)", block).group(1)
     if mark:
         return None if mark.group(1) == new_hash else old[:mark.start()] + block + old[mark.end():]
-    legacy = re.search(r"^## Copilot \(.*?(?=^## |\Z)", old, re.S | re.M)
+    legacy = legacy_span(old)
     if legacy:
-        return old[:legacy.start()] + block + ("\n" + old[legacy.end():] if old[legacy.end():].strip() else "")
+        return old[:legacy[0]] + block + ("\n" + old[legacy[1]:] if old[legacy[1]:].strip() else "")
     sep = "" if old.endswith("\n\n") or not old else ("\n" if old.endswith("\n") else "\n\n")
     return old + sep + block
 
@@ -6853,6 +6865,8 @@ def notes_sync(only: int | None = None) -> None:
             new = apply_section(old, block, mid)
             if new is None or NOTES_FAILED.get(mid) == hashlib.sha1(old.encode("utf-8")).hexdigest():
                 continue
+            if not (new.startswith(old) or mark_replaced(old, new, mid)):
+                continue   # would change text the copilot did not write: not written
             fresh = muesli_record(mid)   # read again right before writing: Muesli may have written meanwhile
             if not fresh or (fresh.get("formattedNotes") or "") != old:
                 continue
@@ -6861,8 +6875,7 @@ def notes_sync(only: int | None = None) -> None:
             _cli("meetings", "update-notes", str(mid), "--stdin", text=new)
             after = muesli_record(mid) or {}
             ok = (after.get("formattedNotes") or "") == new and (after.get("manualNotes") or "") == manual
-            keeps = new.startswith(old) or mark_replaced(old, new, mid)
-            if ok and keeps:
+            if ok:
                 print(f"Muesli notes of meeting {mid}: copilot section written", flush=True)
                 NOTES_FAILED.pop(mid, None)
             else:
@@ -6883,9 +6896,12 @@ def mark_replaced(old: str, new: str, mid: int) -> bool:
     a, b = pat.sub("\0", old, 1), pat.sub("\0", new, 1)
     if a != old and a == b:
         return True
-    legacy = re.compile(r"^## Copilot \(.*?(?=^## |\Z)", re.S | re.M)
-    a, b = legacy.sub("\0", old, 1), pat.sub("\0", new, 1)
-    return a != old and a.rstrip("\n") == b.rstrip("\n")
+    span = legacy_span(old)
+    if not span:
+        return False
+    a, b = old[:span[0]] + "\0" + old[span[1]:], pat.sub("\0", new, 1)
+    squash = lambda t: re.sub(r"\s+", "", t)  # noqa: E731
+    return "\0" in b and squash(a) == squash(b)
 
 
 def merged_markdown(mid: int, items: list[dict]) -> str | None:
