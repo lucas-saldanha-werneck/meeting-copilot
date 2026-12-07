@@ -590,7 +590,8 @@ How it works:
   sends it to the same transcription server, and its lines go first, as with *First*, while Muesli only fills the
   gaps. For a call on the phone with Muesli on the Mac hearing only the room: put the page on a tablet near you and
   tap the button. Keep that page open, in front, with the screen on (the page keeps it on while the meeting is
-  live); a page in the background or a locked screen sends nothing, and the ⚙ says `no audio from the iPad`. The
+  live); a page in the background or a locked screen sends nothing, and the ⚙ says `no audio from the iPad`.
+  After 90 s with no audio from it the device's microphone counts as off and the Mac's page may record again. The
   page needs a secure address (the LAN `https://` address or a tunnel, as for the camera). A phone that is itself
   in a call cannot record: iOS gives the microphone to the call. One page records at a time; the button on any
   page shows which one. In iOS/iPadOS Safari recording needs version 18.4 or later (WebM/Opus).
@@ -603,7 +604,10 @@ How it works:
   (one voice for both). A piece where two people speak goes to one of them, and very similar voices merge. The
   copilot does not know which voice is you, so the talk-time warnings stay quiet. `ASR_SPEAKER_THRESHOLD` on the
   server (0.6) is how close a piece must be to a known voice to be that voice. A server without the model (an
-  older `tools/asr` image) just sends lines without a voice.
+  older `tools/asr` image) just sends lines without a voice. Voices are told apart only while the own lines lead
+  (*First* or a device's microphone); as the backup of a stalled Muesli the microphone is yours and its lines stay
+  `You`. The numbers hold for one capture on the server; with Deepgram they start again with each new recording
+  (after a lost piece of audio), so `Voice 1` can become another person.
 - **The engine.** `MEETING_COPILOT_ASR` is the command that starts the transcription server, for example
   `ssh myserver docker exec -i copilot-asr python3 /app/asr_server.py` (the same ssh connection sharing as
   `REMOTE`; nothing listens on a port). `tools/asr/` has its container: Parakeet TDT 0.6B v3 (int8, 25

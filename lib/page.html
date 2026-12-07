@@ -672,11 +672,9 @@ async function ownOpen() {
 }
 // ---- this device's microphone: any page (a tablet next to the phone call, the phone itself, the Mac) can
 // record its own microphone for the live meeting; the copilot then takes its lines first (Muesli fills gaps)
-const pageId = (() => {
-  const make = () => Math.random().toString(36).slice(2, 12);
-  try { let v = sessionStorage.getItem("mc-page"); if (!v) { v = make(); sessionStorage.setItem("mc-page", v); } return v; }
-  catch { return make(); }
-})();
+// one id per page load (a duplicated tab copies sessionStorage, so it is not kept there): a reloaded page is a new
+// one, and the copilot lets go of the old one's microphone when its audio stops
+const pageId = Math.random().toString(36).slice(2, 12);
 const deviceName = (() => {
   const ua = navigator.userAgent;
   if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";

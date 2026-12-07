@@ -161,6 +161,7 @@ class Logic(unittest.TestCase):
         line = lambda who, a, b: {"who": who, "start": a, "end": b, "text": "x"}
         self.assertTrue(copilot.compute_metrics([line("You", 0, 200)])["solo"])
         self.assertTrue(copilot.compute_metrics([line("Voice 1", 0, 5), line("Voice 2", 5, 9)])["solo"])
+        self.assertFalse(copilot.compute_metrics([line("Voice 1", 0, 5), line("Others", 5, 9)])["solo"])
         self.assertFalse(copilot.compute_metrics([line("Others", 0, 5), line("You", 5, 900)])["solo"])
 
     def test_silent_notice_needs_rounds_and_time(self):
@@ -8243,13 +8244,15 @@ class OwnTranscription(unittest.TestCase):
         eng.on_text("from the iPad", self.t - 2, self.t - 1, "Parakeet", 1)
         last = copilot.E.lines[-1]
         self.assertEqual((last["text"], last["who"]), ("from the iPad", "Voice 2"))
-        self.muesli("late Muesli line", spoken=self.t - 120)                    # minutes late: covered
+        self.t += 60
+        self.muesli("same speech, a minute late", spoken=self.t - 61)             # held by the own line
         self.assertEqual(copilot.E.lines[-1]["text"], "from the iPad")
         self.assertTrue(self.own.active)                                          # still first
         self.assertIn("1 late lines left out", self.own.public()["status"])
-        self.t += 30                                                              # the iPad page went quiet
-        self.muesli("Muesli fills the gap", spoken=self.t - 5)
-        self.assertEqual(copilot.E.lines[-1]["text"], "Muesli fills the gap")
+        self.muesli("said while the iPad heard nothing", spoken=self.t - 30)      # a gap: Muesli fills it
+        self.assertEqual(copilot.E.lines[-1]["text"], "said while the iPad heard nothing")
+        eng.on_text("short", self.t - 0.6, self.t - 0.2, "Parakeet", None)       # too short for a voice: the last
+        self.assertEqual(copilot.E.lines[-1]["who"], "Voice 2")
         self.at(1)
         self.assertIn("no audio from the iPad", self.own.public()["status"])
         self.assertTrue(self.own.set_device("other", "", False, None))           # another page's off is ignored
@@ -8257,6 +8260,29 @@ class OwnTranscription(unittest.TestCase):
         self.assertTrue(self.own.set_device("pg1", "", False, None))
         self.at(1)
         self.assertFalse(self.own.capture)                                        # auto, Muesli writing: off
+
+    def test_device_that_goes_away_lets_go_and_works_with_the_setting_off(self):
+        copilot.S.own_mode = "off"
+        self.assertTrue(self.own.set_device("pg1", "iPad", True, 7))
+        self.at(1)
+        self.at(1)
+        self.assertTrue(self.own.capture and self.own.active)
+        self.assertNotEqual(self.own.public()["status"], "Off")
+        self.assertEqual(self.own.public()["mode"], "off")                        # the ⚙ choice is unchanged
+        self.at(copilot.OWN_DEVICE_GONE_S)                                        # no audio from it
+        self.assertEqual(self.own.device, "")
+        self.at(1)
+        self.assertFalse(self.own.capture)
+
+    def test_first_mode_never_doubles_a_line_muesli_wrote_first(self):
+        copilot.S.own_mode = "first"
+        self.at(1)
+        self.at(1)
+        eng = FakeEngine.made[-1]
+        self.own.audio("abc", 0, self.t * 1000, b"x", "macpage")
+        self.muesli("Muesli was faster", spoken=self.t - 1)
+        eng.on_text("Muesli was faster", self.t - 2, self.t - 1, "Parakeet")
+        self.assertEqual([f["text"] for f in copilot.E.lines], ["Muesli was faster"])
 
     def test_first_mode_takes_own_lines_at_once(self):
         copilot.S.own_mode = "first"
