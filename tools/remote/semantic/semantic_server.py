@@ -452,10 +452,6 @@ class Handler(socketserver.StreamRequestHandler):
             self.wfile.flush()
 
 
-class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
-
-
 def save(index) -> None:
     """Writes the index; a failure (a data folder this user cannot write) is logged, the service keeps it in
     memory and goes on."""
@@ -506,6 +502,8 @@ def serve() -> int:
     for p in (tmp,):
         if os.path.exists(p):
             os.remove(p)
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):   # Linux / macOS only
+        daemon_threads = True
     srv = Server(tmp, Handler)
     srv.state = state
     os.chmod(tmp, 0o660)
