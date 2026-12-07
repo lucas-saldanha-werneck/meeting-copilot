@@ -6170,6 +6170,7 @@ class Live(unittest.TestCase):
                         FAKE_CLAUDE_LOG=self.claude_log,
                         MEETING_COPILOT_CONFIG=os.path.join(t, "no-config"),
                         MEETING_COPILOT_API_CREDIT="off",   # never an API-credit wrapper installed on this machine
+                        MEETING_COPILOT_MUESLI_CLI="off", MEETING_COPILOT_MERGED_FILE="0",   # own tests below
                         MEETING_COPILOT_DB=self.db, MEETING_COPILOT_PORT=str(self.port),
                         MEETING_COPILOT_SESSIONS_DIR=self.sessions,
                         MEETING_COPILOT_POLL_S="0.2", MEETING_COPILOT_ASSIST_S="0.5",
@@ -8340,6 +8341,103 @@ class OwnTranscription(unittest.TestCase):
         self.assertFalse(self.own.capture)
         self.assertTrue(eng.stopping)
         self.assertEqual(self.own.public()["status"], "Waiting for a Muesli meeting")
+
+
+@unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
+class MuesliNotesSection(unittest.TestCase):
+    """The copilot section in the Muesli notes: append only, marked, put back after a rewrite. A fake
+    `muesli-cli` keeps one meeting in a JSON file."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.rec = os.path.join(self.tmp, "rec.json")
+        cli = os.path.join(self.tmp, "muesli-cli")
+        with open(cli, "w") as f:
+            f.write("#!%s\nimport json, sys\nrec = %r\nd = json.load(open(rec))\na = sys.argv[1:]\n"
+                    "if a[:2] == ['meetings', 'get']:\n    print(json.dumps({'ok': True, 'data': d}))\n"
+                    "elif a[:2] == ['meetings', 'update-notes']:\n    d['formattedNotes'] = sys.stdin.read()\n"
+                    "    json.dump(d, open(rec, 'w'))\n" % (PY, self.rec))
+        os.chmod(cli, 0o755)
+        self.old = copilot.S
+        copilot.S = copilot.Settings({"MEETING_COPILOT_DATA_DIR": os.path.join(self.tmp, "data"),
+                                      "MEETING_COPILOT_MUESLI_CLI": cli,
+                                      "MEETING_COPILOT_DB": os.path.join(self.tmp, "none.db")})
+        copilot.NOTES_FAILED.clear()
+        self.items = [{"ts": 1_700_000_000.0, "kind": "say", "text": "Offer twelve percent."},
+                      {"ts": 1_700_000_060.0, "kind": "ask", "text": "Which date?"}]
+
+    def tearDown(self):
+        copilot.S = self.old
+
+    def put(self, **kw):
+        d = {"status": "completed", "formattedNotes": "## Summary\nMine.\n", "manualNotes": "typed"}
+        d.update(kw)
+        with open(self.rec, "w") as f:
+            json.dump(d, f)
+
+    def get(self):
+        with open(self.rec) as f:
+            return json.load(f)
+
+    def save_block(self):
+        d = copilot.S.data_dir / "notes"
+        d.mkdir(parents=True)
+        (d / "7.md").write_text(copilot.notes_block(7, self.items), encoding="utf-8")
+
+    def test_append_keeps_the_old_text_and_is_idempotent(self):
+        self.put()
+        self.save_block()
+        copilot.notes_sync()
+        got = self.get()
+        self.assertTrue(got["formattedNotes"].startswith("## Summary\nMine.\n"))
+        self.assertIn("Offer twelve percent.", got["formattedNotes"])
+        self.assertIn("meeting-copilot:begin id=7", got["formattedNotes"])
+        self.assertEqual(got["manualNotes"], "typed")
+        once = got["formattedNotes"]
+        copilot.notes_sync()
+        self.assertEqual(self.get()["formattedNotes"], once)
+
+    def test_waits_for_completed_and_comes_back_after_a_rewrite(self):
+        self.put(status="processing")
+        self.save_block()
+        copilot.notes_sync()
+        self.assertNotIn("meeting-copilot", self.get()["formattedNotes"])
+        self.put()
+        copilot.notes_sync()
+        self.assertIn("meeting-copilot", self.get()["formattedNotes"])
+        self.put(formattedNotes="## New summary\nRewritten.\n")   # Muesli wrote its notes again
+        copilot.notes_sync()
+        got = self.get()["formattedNotes"]
+        self.assertTrue(got.startswith("## New summary\nRewritten.\n"))
+        self.assertIn("Which date?", got)
+
+    def test_replaces_an_older_copilot_heading_only(self):
+        self.put(formattedNotes="## Summary\nMine.\n\n## Copilot (old)\n- stale line\n")
+        self.save_block()
+        copilot.notes_sync()
+        got = self.get()["formattedNotes"]
+        self.assertTrue(got.startswith("## Summary\nMine.\n\n"))
+        self.assertNotIn("stale line", got)
+        self.assertEqual(got.count("## Copilot"), 1)
+
+    def test_changed_items_replace_only_the_marked_block(self):
+        self.put()
+        self.save_block()
+        copilot.notes_sync()
+        self.items.append({"ts": 1_700_000_120.0, "kind": "say", "text": "A third thing."})
+        self.save_block_again()
+        copilot.notes_sync()
+        got = self.get()["formattedNotes"]
+        self.assertIn("A third thing.", got)
+        self.assertEqual(got.count("meeting-copilot:begin"), 1)
+        self.assertTrue(got.startswith("## Summary\nMine.\n"))
+
+    def save_block_again(self):
+        (copilot.S.data_dir / "notes" / "7.md").write_text(copilot.notes_block(7, self.items), encoding="utf-8")
+
+    def test_off_without_the_cli(self):
+        s = copilot.Settings({"MEETING_COPILOT_MUESLI_CLI": "off"})
+        self.assertFalse(s.notes_on)
 
 
 class PageSettings(unittest.TestCase):
