@@ -56,7 +56,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.33.0"
+__version__ = "0.34.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -69,8 +69,9 @@ WINDOW_S = 180             # how much of the conversation the AI sees
 AI_TIMEOUT_S = 30          # one spawned `claude -p` suggestions call (start-up under load took up to 12 s)
 DATA_TIMEOUT_S = 40        # one fact search with tools (usually 10-15 s); it has its own queue
 QUESTION_WORD = "pergunta"   # the default spoken trigger (the word is configurable: MEETING_COPILOT_QUESTION_WORD)
-OWN_MODES = ("off", "always", "auto")   # own transcription (MEETING_COPILOT_OWN_TRANSCRIPTION, the page's ⚙)
-OWN_MODE_LABELS = {"off": "Off", "always": "Always", "auto": "Only if Muesli stops"}
+OWN_MODES = ("off", "always", "auto", "first")   # own transcription (MEETING_COPILOT_OWN_TRANSCRIPTION, the page's ⚙)
+OWN_MODE_LABELS = {"off": "Off", "always": "Always", "auto": "Only if Muesli stops",
+                   "first": "First (fast; Muesli fills the gaps)"}
 DEEPGRAM_URL = "wss://api.deepgram.com/v1/listen"
 LOOK_TIMEOUT_S = 90        # one Look call (6-9 s on a quiet Mac; a Mac out of memory needed more than 30 s
                            # only to start `claude`); MEETING_COPILOT_LOOK_TIMEOUT_S sets another value
@@ -773,6 +774,13 @@ class Settings:
         except ValueError:
             self.notices.append(f"MEETING_COPILOT_SILENT_ROUNDS must be a whole number, using 5: {g('SILENT_ROUNDS')}")
             self.silent_rounds = 5
+        # SILENT_S: and only once no suggestion came for this long. Rounds run every few seconds, so 5 empty
+        # rounds is half a minute: a normal pause for a copilot that speaks up every 10-60 s.
+        try:
+            self.silent_s = max(0.0, float(g("SILENT_S", "120")))
+        except ValueError:
+            self.notices.append(f"MEETING_COPILOT_SILENT_S is not a number, using 120: {g('SILENT_S')}")
+            self.silent_s = 120.0
         self.models = []
         for m in g("MODELS", "sonnet,opus,haiku").replace(" ", ",").split(","):
             if not m:
@@ -993,13 +1001,16 @@ class Settings:
         self.question_word = "" if qw.lower() in ("off", "0", "no", "none") else qw
         self.config_question_word = self.question_word   # the page's ⚙ may replace it (see load_page_settings)
         # Own transcription: the copilot transcribes the Mac's microphone itself (the page on the Mac records it)
-        # when Muesli stops writing. OWN_TRANSCRIPTION: off | always | auto (only if Muesli stops; the default).
+        # when Muesli stops writing. OWN_TRANSCRIPTION: off | always | auto (only if Muesli stops; the default) |
+        # first (its lines go in as soon as they come and Muesli's only fill the gaps: for a Muesli that runs
+        # minutes late, or one microphone for the whole room). A device that turns on its own microphone on the
+        # page (OwnTranscription.set_device) works as "first" while it is on.
         # ASR: the command that starts the transcription server (tools/asr), e.g.
         # ssh myserver docker exec -i copilot-asr python3 /app/asr_server.py. Deepgram is the reserve when it
         # fails, with a key (see deepgram_key). Neither: own transcription is not set up.
         mode = g("OWN_TRANSCRIPTION", "auto").strip().lower()
         if mode not in OWN_MODES:
-            self.notices.append(f"MEETING_COPILOT_OWN_TRANSCRIPTION must be off, always or auto, using auto: {mode}")
+            self.notices.append(f"MEETING_COPILOT_OWN_TRANSCRIPTION must be off, always, auto or first, using auto: {mode}")
             mode = "auto"
         self.own_mode = self.config_own_mode = mode
         try:
@@ -1009,6 +1020,9 @@ class Settings:
             self.asr = []
         # Muesli counts as stopped after this long with no new line during a live meeting (or 2 read errors)
         self.asr_stall_s = self._num(g, "ASR_STALL_S", 25.0)
+        # OWN_SPEAKERS=1 (the default): the own transcription tells voices apart by their sound (the server's
+        # speaker model, Deepgram's diarize) and its lines say "Voice 1", "Voice 2"... instead of "You".
+        self.own_speakers = g("OWN_SPEAKERS", "1").strip().lower() not in ("0", "no", "false", "off")
         dk = g("DEEPGRAM_KEY_FILE").strip()
         self.deepgram_key_file = _expand(dk) if dk else ""
         self.deepgram_url = g("DEEPGRAM_URL", DEEPGRAM_URL)
@@ -1687,6 +1701,7 @@ class State:
         self.vision_used_at = 0.0
         self.rounds: list[dict] = []      # response time of each suggestions round (see record_round)
         self.silent = 0                   # suggestions rounds in a row with new speech and an empty answer
+        self.silent_since = 0.0           # when the first of them ran
 
     def ai_allowed(self, meeting_id=None) -> bool:
         """May the AI run for this meeting (default: the current one)? Always yes without CONFIRM_AI."""
@@ -1771,8 +1786,7 @@ class State:
                 "remote": REMOTE.public(),
                 "ai_model": {"current": S.model, "next": next_model(), "silent": self.silent,
                              "silent_min": S.silent_rounds,
-                             "show": S.silent_rounds > 0 and self.silent >= S.silent_rounds
-                             and self.meeting is not None and self.ai_allowed()},
+                             "show": silent_shown(self, now()) and self.meeting is not None and self.ai_allowed()},
                 "now": clock(now()),
             }
 
@@ -1939,6 +1953,10 @@ def compute_metrics(lines: list[dict]) -> dict:
         "monologue_s": round(monologue),
         "wpm": round(words_me / min_me) if me else 0,
         "questions": questions,
+        # one microphone: nobody but "You" or voices told apart by sound ("Voice 1"..., the user unknown) in the
+        # whole meeting: talking alone, or one microphone for the room. The talk-time rules mean nothing then.
+        # One line from someone else (Muesli's computer audio), even long ago, and they apply.
+        "solo": not any(f["who"] != "You" and not VOICE_RE.match(f["who"]) for f in lines),
     }
 
 
@@ -1950,11 +1968,12 @@ def check_warnings(m: dict, recent_kinds: set[str] | None = None, muted: set[str
         recent_kinds = {a["kind"] for a in E.warnings if now() - a["ts"] < REPEAT_WARNING_S}
     muted = E.muted if muted is None else muted
     rules = []
-    if m["monologue_s"] >= 90:
+    solo = m.get("solo")
+    if m["monologue_s"] >= 90 and not solo:
         rules.append(("monologue", f"You have been talking for {m['monologue_s']} s. Make room: ask a question."))
-    if m["minutes"] >= 2 and m["you_pct_5min"] >= 70:
+    if m["minutes"] >= 2 and m["you_pct_5min"] >= 70 and not solo:
         rules.append(("talks_too_much", f"You spoke {m['you_pct_5min']}% of the last 5 min. Listen more."))
-    if m["minutes"] >= 4 and m["questions"] < m["minutes"] / 4:
+    if m["minutes"] >= 4 and m["questions"] < m["minutes"] / 4 and not solo:
         rules.append(("few_questions", f"Only {m['questions']} question(s) in {m['minutes']} min. Ask more."))
     if m["wpm"] > 190:
         rules.append(("fast", f"Pace of {m['wpm']} words/min. Slow down."))
@@ -2549,6 +2568,11 @@ def _communicate(p: subprocess.Popen, message: str, timeout: float, posix: bool)
         raise ClaudeTimeout(timeout, err or "") from None
 
 
+VOICE_RE = re.compile(r"Voice \d+$")
+VOICES_NOTE = ('"Voice 1", "Voice 2"...: one microphone hears the whole room and the voices are told apart by '
+               'their sound (not names; the user is one of them, and a voice can be split or merged by mistake).')
+
+
 def fmt(fs: list[dict]) -> str:
     return "\n".join(f"[{int(f['start'] // 60):02d}:{int(f['start'] % 60):02d}] {f['who']}: {f['text']}" for f in fs)
 
@@ -2572,6 +2596,8 @@ def transcript(lines: list[dict], seen_until: int) -> str:
     if before:
         parts.append("## BEFORE (context)\n" + fmt(before))
     parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
+    if any(VOICE_RE.match(f["who"]) for f in window):
+        parts.insert(0, VOICES_NOTE)
     return "\n\n".join(parts)
 
 
@@ -3315,10 +3341,19 @@ def count_silent(lines: list[dict], seen: int, reply: dict | None, model: str, t
     if model != S.model or not any(f["id"] > seen for f in lines):
         return
     empty = reply is None or not any(reply.get(k) for k in ("say", "ask", "corrections"))
+    was = silent_shown(E, ts)
     E.silent = E.silent + 1 if empty else 0
-    if empty and S.silent_rounds and E.silent == S.silent_rounds:
-        print(f"{clock(ts)} no suggestions from the AI ({model}) for {E.silent} rounds in a row while people "
-              f"spoke: the page offers to switch to {next_model()}", flush=True)
+    if E.silent == 1:
+        E.silent_since = ts
+    if not was and silent_shown(E, ts):
+        print(f"{clock(ts)} no suggestions from the AI ({model}) for {E.silent} rounds in a row "
+              f"({ts - E.silent_since:.0f} s) while people spoke: the page offers to switch to {next_model()}",
+              flush=True)
+
+
+def silent_shown(e, t: float) -> bool:
+    """The page's "AI silent" notice: SILENT_ROUNDS empty rounds in a row, and SILENT_S since the first."""
+    return bool(S.silent_rounds) and e.silent >= S.silent_rounds and t - e.silent_since >= S.silent_s
 
 
 def is_empty(text: str) -> bool:
@@ -5582,11 +5617,15 @@ def mic_loop() -> None:
 # join the same list as Muesli's (src "own"). One source at a time: while Muesli writes, the own lines are kept
 # aside (OWN_BUFFER_S) and only fill the gap when Muesli stops; a Muesli line that comes back takes over again,
 # and one already covered by an own line is dropped. The microphone hears the room: with headphones, only you.
+# "First" (the mode, or a device that turned on its own microphone on the page, e.g. a tablet next to a phone
+# call): the own lines go in as soon as they come, and a Muesli line goes in only when no own line covers its
+# time (Muesli minutes late, or the own capture stopped). A device's page records instead of the Mac's.
 
 OWN_UPLOAD_MAX = 512_000   # one audio piece from the page (half a second of Opus is about 2-4 KB)
 OWN_BUFFER_S = 180.0       # own lines kept aside while Muesli writes, to fill the gap when it stops
 OWN_HOLD_S = 60.0          # auto: the capture goes on this long after Muesli writes again (it may stop again)
 OWN_PAGE_S = 8.0           # capturing and no audio from the page on the Mac for this long: say it is not open
+OWN_DEVICE_GONE_S = 90.0   # no audio from the device that turned its microphone on for this long: it is off
 OWN_READY_S = 90.0         # the transcription server must load its model within this
 OWN_ERRORS = 2             # Muesli read errors in a row that count as "Muesli stopped"
 OWN_CHECK_S = 600.0        # how often the server is checked (`--check`) while nothing captures
@@ -5649,7 +5688,8 @@ class ParakeetEngine:
         self.stopping = False
         self.err = ""
         self.started = now()
-        self.p = subprocess.Popen(remote_command([], base=S.asr), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen(remote_command(["--speakers"] if S.own_speakers else [], base=S.asr),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE)
         for target in (self._write, self._read, self._read_err):
             threading.Thread(target=target, daemon=True).start()
@@ -5715,8 +5755,9 @@ class ParakeetEngine:
             elif d.get("text"):
                 start = self.starts.get(int(d.get("stream") or 0))
                 if start is not None:
+                    sp = d.get("speaker")
                     self.on_text(str(d["text"]), start + float(d.get("t0") or 0), start + float(d.get("t1") or 0),
-                                 self.name)
+                                 self.name, sp if isinstance(sp, int) and not isinstance(sp, bool) else None)
             elif d.get("error"):
                 self.err = str(d["error"])[:200]
                 print(f"{clock(now())} own transcription: Parakeet: {self.err}", flush=True)
@@ -5843,7 +5884,7 @@ class DeepgramEngine:
     def url(self) -> str:
         sep = "&" if "?" in S.deepgram_url else "?"
         q = urlencode({"model": "nova-3", "language": S.deepgram_language, "smart_format": "true",
-                                    "punctuate": "true", "endpointing": "300"})
+                       "punctuate": "true", "endpointing": "300", **({"diarize": "true"} if S.own_speakers else {})})
         return S.deepgram_url + sep + q
 
     def new_stream(self, start: float) -> None:
@@ -5909,9 +5950,42 @@ class DeepgramEngine:
                 text = str(alt[0].get("transcript") or "").strip()
                 if d.get("type") == "Results" and d.get("is_final", True) and text:
                     t0 = start + float(d.get("start") or 0)
-                    self.on_text(text, t0, t0 + float(d.get("duration") or 0), self.name)
+                    self.on_text(text, t0, t0 + float(d.get("duration") or 0), self.name,
+                                 deepgram_speaker(alt[0]) if S.own_speakers else None)
             except (ValueError, AttributeError, TypeError, IndexError):
                 continue
+
+
+def deepgram_speaker(alt: dict) -> int | None:
+    """The speaker most of a Deepgram result's words came from (diarize=true), or None."""
+    count: dict[int, int] = {}
+    for w in alt.get("words") or []:
+        sp = w.get("speaker") if isinstance(w, dict) else None
+        if isinstance(sp, int) and not isinstance(sp, bool):
+            count[sp] = count.get(sp, 0) + 1
+    return max(count, key=count.get) if count else None
+
+
+def _span(f: dict) -> tuple[float, float]:
+    """When a Muesli line was said: (from, to) in clock seconds, from its spoken_at and its length."""
+    try:
+        dur = min(60.0, max(0.0, float(f["end"]) - float(f["start"])))
+    except (KeyError, TypeError, ValueError):
+        dur = 0.0
+    return f["spoken_at"] - dur, f["spoken_at"]
+
+
+def _held(span: tuple[float, float], spans: list[tuple[float, float]]) -> bool:
+    """Is most of `span` (or its moment, when it has no length) inside the other source's lines?"""
+    a0, a1 = span
+    if a1 - a0 < 0.5:
+        return any(b0 - 0.5 <= a1 <= b1 + 0.5 for b0, b1 in spans)
+    inside = sum(max(0.0, min(a1, b1) - max(a0, b0)) for b0, b1 in spans)
+    return inside >= 0.5 * (a1 - a0)
+
+
+def _recent_spans(spans: list[tuple[float, float]], t: float) -> list[tuple[float, float]]:
+    return [sp for sp in spans if sp[1] >= t - OWN_BUFFER_S * 5][-2000:]
 
 
 def own_engines() -> list[str]:
@@ -5958,6 +6032,35 @@ class OwnTranscription:
         self.page_err = ""
         self.restart = False
         self.n_lines = 0
+        self.n_dropped = 0          # "first": Muesli lines left out as an own line already covered them
+        self.own_spans: list[tuple[float, float]] = []      # "first": (said from, to) of the own lines in the list
+        self.muesli_spans: list[tuple[float, float]] = []   # ... and of the Muesli lines in the list
+        self.last_voice: int | None = None
+        self.device = ""            # the page (its id) on another device that records its own microphone
+        self.device_name = ""
+
+    def first(self) -> bool:
+        """Own lines first, Muesli's only in the gaps? Call with the lock held."""
+        return bool(self.device) or S.own_mode == "first"
+
+    def set_device(self, page: str, name: str, on: bool, mid) -> bool:
+        """A page on another device turns its own microphone on or off for the live meeting. False: the meeting
+        changed, or no transcription engine is set up."""
+        with self.lock:
+            if not on:
+                if self.device and (not page or page == self.device):
+                    print(f"{clock(now())} own transcription: microphone of the {self.device_name} turned off", flush=True)
+                    self.device, self.device_name, self.stream, self.page_err = "", "", None, ""
+                return True
+            if mid is None or mid != self.meeting or (E.meeting or {}).get("id") != mid or not own_engines():
+                return False
+            if page != self.device:
+                self.device, self.device_name = page, name
+                self.stream, self.seq, self.page_at, self.page_err = None, -1, now(), ""
+                print(f"{clock(now())} own transcription: microphone of the {name} turned on (its lines first)",
+                      flush=True)
+        CHANGES.bump()
+        return True
 
     # -- Muesli
     def read_ok(self) -> None:
@@ -5969,14 +6072,25 @@ class OwnTranscription:
             self.errors += 1
 
     def muesli_lines(self, lines: list[dict], t: float) -> list[dict]:
-        """Muesli wrote: it takes over again. A line said before the newest own line in the list is dropped."""
+        """Muesli wrote: it takes over again. A line said before the newest own line in the list is dropped.
+        "First": the own lines stay in charge; only Muesli lines said after the newest own line go in."""
         with self.lock:
             self.muesli_at, self.errors = t, 0
-            keep = [f for f in lines if not (self.covered and f.get("spoken_at") and f["spoken_at"] <= self.covered + 0.5)]
+            first = self.active and self.capture and self.first()
+            if first:   # left out only when an own line already holds the same speech (said at the same time)
+                keep = [f for f in lines if not (f.get("spoken_at") and _held(_span(f), self.own_spans))]
+            else:
+                keep = [f for f in lines
+                        if not (self.covered and f.get("spoken_at") and f["spoken_at"] <= self.covered + 0.5)]
             for f in lines:
                 if f.get("spoken_at"):
                     self.muesli_spoken = max(self.muesli_spoken, f["spoken_at"])
-            if self.active:
+            for f in keep:
+                if f.get("spoken_at"):
+                    self.muesli_spans = _recent_spans(self.muesli_spans + [_span(f)], t)
+            if first:
+                self.n_dropped += len(lines) - len(keep)
+            elif self.active:
                 self.active = False
                 self.hold_until = t + OWN_HOLD_S
                 print(f"{clock(t)} own transcription: Muesli writes again, back to its lines"
@@ -5988,7 +6102,7 @@ class OwnTranscription:
         return self.errors >= OWN_ERRORS or t - self.muesli_at >= S.asr_stall_s
 
     # -- lines from an engine
-    def on_text(self, text: str, t0: float, t1: float, engine: str) -> None:
+    def on_text(self, text: str, t0: float, t1: float, engine: str, speaker: int | None = None) -> None:
         t = now()
         start = parse_iso((E.meeting or {}).get("start"))
         base = start.timestamp() if start else t0
@@ -5998,6 +6112,18 @@ class OwnTranscription:
             if not self.capture:
                 return
             self.lags = (self.lags + [round(t - t1, 2)])[-OWN_LAGS:]
+            first = self.active and self.first()
+            if first and _held((t0, t1), self.muesli_spans):
+                return   # Muesli was faster: its line for this speech is in already
+            # voices told apart only when the own lines lead (one microphone for the room); as a backup for a
+            # stalled Muesli the microphone is the user's, "You" as before. A piece too short for a voice: the last.
+            if first and S.own_speakers:
+                if isinstance(speaker, int) and not isinstance(speaker, bool) and 0 <= speaker < 50:
+                    self.last_voice = speaker
+                if self.last_voice is not None:
+                    line["who"] = f"Voice {self.last_voice + 1}"
+            if first:
+                self.own_spans = _recent_spans(self.own_spans + [(t0, t1)], t)
             if self.active:
                 self.covered = max(self.covered, t1)
                 self.n_lines += 1
@@ -6053,13 +6179,14 @@ class OwnTranscription:
             eng.stop()
 
     # -- audio from the page on the Mac
-    def audio(self, stream: str, seq: int, start_ms: float, data: bytes) -> tuple[int, str]:
+    def audio(self, stream: str, seq: int, start_ms: float, data: bytes, page: str = "") -> tuple[int, str]:
         """One piece of the page's recording. 409 "restart": the page starts a new recording (a piece was lost,
-        or a new engine needs a fresh header); 409 "off": it stops recording."""
+        or a new engine needs a fresh header); 409 "off": it stops recording (also a page that is not the one
+        that should record: the device's, when one turned its microphone on)."""
         t = now()
         with self.lock:
             mid = (E.meeting or {}).get("id")
-            if not self.capture or mid is None or mid != self.meeting:
+            if not self.capture or mid is None or mid != self.meeting or (self.device and page != self.device):
                 return 409, "off"
             if self.stream is not None and stream != self.stream and t - self.page_at < 5:
                 return 409, "busy"   # another page on the Mac records already
@@ -6074,7 +6201,8 @@ class OwnTranscription:
                 if seq != 0:
                     return 409, "restart"
                 self.stream, self.seq = stream, -1
-                eng.new_stream(start_ms / 1000.0 if start_ms > 0 else t)
+                # the page's clock (another device's may be off): trusted only when close to this Mac's
+                eng.new_stream(start_ms / 1000.0 if 0 < start_ms and abs(start_ms / 1000.0 - t) < 10 else t - 0.5)
             if seq != self.seq + 1:
                 self.stream = None
                 return 409, "restart"
@@ -6102,9 +6230,20 @@ class OwnTranscription:
             with self.lock:
                 self.reset(mid)
             changed = True
-        mode = S.own_mode if own_engines() else "off"
+        engines = own_engines()
+        mode = S.own_mode if engines else "off"
         with self.lock:
-            stalled = mid is not None and mode != "off" and self.stalled(t)
+            if self.device and t - self.page_at > OWN_DEVICE_GONE_S:
+                # the device's page went away (closed, asleep, reloaded): the Mac's page may record again
+                print(f"{clock(t)} own transcription: no audio from the {self.device_name} for "
+                      f"{OWN_DEVICE_GONE_S:g} s, its microphone is off", flush=True)
+                self.device, self.device_name, self.stream, self.page_err = "", "", None, ""
+                changed = True
+            device = bool(self.device) and bool(engines)
+            if device and mode == "off":
+                mode = "first"   # turned on on a device: on even with the own transcription off in the ⚙
+            first = mid is not None and mode != "off" and (device or mode == "first")
+            stalled = mid is not None and mode != "off" and (self.stalled(t) or (first and self.capture))
             if stalled and not self.active:
                 self.active, self.active_since = True, t
                 since = max(self.muesli_spoken, self.covered, self.muesli_at - 5)
@@ -6113,7 +6252,8 @@ class OwnTranscription:
                 if fill:
                     self.covered = max(f["spoken_at"] for f in fill)
                     self.n_lines += len(fill)
-                why = "Muesli cannot be read" if self.errors >= OWN_ERRORS else \
+                why = f"{self.device_name or 'own'} microphone first" if first else \
+                    "Muesli cannot be read" if self.errors >= OWN_ERRORS else \
                     f"no Muesli line for {_ago(t - self.muesli_at)}"
                 print(f"{clock(t)} own transcription: {why}, own lines take over"
                       + (f" ({len(fill)} kept aside fill the gap)" if fill else ""), flush=True)
@@ -6123,7 +6263,8 @@ class OwnTranscription:
             if not stalled and self.active:
                 self.active = False
                 changed = True
-            want = mid is not None and mode != "off" and (mode == "always" or self.active or t < self.hold_until)
+            want = mid is not None and mode != "off" and (mode in ("always", "first") or device or self.active
+                                                          or t < self.hold_until)
             if want and self.capture and t - self.capture_since > S.mic_max_s:
                 want = False
             start = want and not self.capture
@@ -6175,8 +6316,9 @@ class OwnTranscription:
     def public(self) -> dict:
         t = now()
         engines = own_engines()
-        mode = S.own_mode
         with self.lock:
+            setting = S.own_mode   # the ⚙ choice; a device's microphone works even with it off
+            mode = "first" if self.device and engines and setting == "off" else setting
             eng = self.engine
             live = E.meeting is not None
             if not engines:
@@ -6186,7 +6328,10 @@ class OwnTranscription:
             elif not live:
                 status = "Waiting for a Muesli meeting"
             else:
-                if self.errors >= OWN_ERRORS:
+                if self.capture and self.first() and eng is not None and eng.ready and not self.page_err:
+                    muesli = "Muesli fills the gaps" + (f" ({self.n_dropped} late lines left out)"
+                                                        if self.n_dropped else "")
+                elif self.errors >= OWN_ERRORS:
                     muesli = "Muesli cannot be read"
                 elif t - self.muesli_at >= S.asr_stall_s:
                     muesli = f"Muesli silent for {_ago(t - self.muesli_at)}"
@@ -6202,10 +6347,16 @@ class OwnTranscription:
                 elif not eng.ready:
                     own = f"starting {eng.name}…"
                 elif self.page_err:
-                    own = {"denied": "the microphone is blocked for the page on the Mac",
-                           }.get(self.page_err, "the microphone could not be opened on the Mac")
+                    where = f"the {self.device_name}" if self.device else "the Mac"
+                    own = {"denied": f"the microphone is blocked for the page on {where}",
+                           }.get(self.page_err, f"the microphone could not be opened on {where}")
+                elif self.device and t - self.page_at > OWN_PAGE_S:
+                    own = (f"no audio from the {self.device_name}: keep this page open there, in front, with the "
+                           "screen on")
                 elif t - self.page_at > OWN_PAGE_S:
                     own = "open this page in Chrome on the Mac (it records the Mac's microphone)"
+                elif self.active and self.device:
+                    own = f"writing from the {self.device_name}'s microphone ({eng.name})"
                 elif self.active:
                     own = f"own transcription writing ({eng.name})"
                 else:
@@ -6213,11 +6364,12 @@ class OwnTranscription:
                 status = f"{muesli} · {own}"
             lags = sorted(self.lags)
             return {
-                "mode": mode, "modes": [{"value": m, "label": OWN_MODE_LABELS[m]} for m in OWN_MODES],
+                "mode": setting, "modes": [{"value": m, "label": OWN_MODE_LABELS[m]} for m in OWN_MODES],
                 "engines": engines, "capture": self.capture and live, "active": self.active,
                 "engine": eng.name if eng is not None else "", "status": status, "lines": self.n_lines,
                 "lag": {"last": self.lags[-1], "median": lags[len(lags) // 2], "n": len(lags)} if lags else None,
                 "question_word": S.question_word, "question_word_default": S.config_question_word,
+                "device": self.device, "device_name": self.device_name, "first": self.first(),
             }
 
 
@@ -7574,7 +7726,10 @@ class Page(BaseHTTPRequestHandler):
             return self._send(400, b"seq", "text/plain")
         if not re.fullmatch(r"[A-Za-z0-9]{1,32}", stream) or seq < 0:
             return self._send(400, b"stream", "text/plain")
-        code, msg = OWN.audio(stream, seq, start, raw)
+        page = q.get("page", "")
+        if page and not re.fullmatch(r"[A-Za-z0-9]{1,32}", page):
+            return self._send(400, b"page", "text/plain")
+        code, msg = OWN.audio(stream, seq, start, raw, page)
         self._send(code, msg.encode(), "text/plain")
 
     def do_POST(self):
@@ -7666,13 +7821,26 @@ class Page(BaseHTTPRequestHandler):
                              daemon=True).start()
             return self._json(200, {"ok": True, "model": new, "next": next_model()})
         if path == "/own":
-            # {"error": "denied" | "error"}: the page on the Mac could not open the microphone for the capture
+            # {"device": true, "page": <id>, "name": "iPad", "meeting": <id shown>}: this page (on any device)
+            # records its own microphone for the live meeting, and its lines go first; {"device": false}: off.
+            # {"error": "denied" | "error"}: the recording page could not open the microphone for the capture
+            if "device" in body:
+                page, name = body.get("page"), body.get("name")
+                mid = body.get("meeting")
+                if not (isinstance(page, str) and re.fullmatch(r"[A-Za-z0-9]{1,32}", page)):
+                    return self._send(400, b"page", "text/plain")
+                name = name if isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z ]{0,19}", name) else "device"
+                mid = mid if isinstance(mid, int) and not isinstance(mid, bool) else None
+                if not OWN.set_device(page, name, body.get("device") is True, mid):
+                    return self._send(409, b"no live meeting, or no transcription set up", "text/plain")
+                CHANGES.bump()
+                return self._json(200, {"ok": True})
             err = body.get("error")
             OWN.page_error(err if err in ("denied", "error") else "error")
             CHANGES.bump()
             return self._json(200, {"ok": True})
         if path == "/settings":
-            # the ⚙: {"own_mode": "off"|"always"|"auto"} and/or {"question_word": "..." ("" = spoken questions off)}
+            # the ⚙: {"own_mode": "off"|"always"|"auto"|"first"} and/or {"question_word": "..." ("" = spoken questions off)}
             mode, word = body.get("own_mode"), body.get("question_word")
             if mode is not None and mode not in OWN_MODES:
                 return self._send(400, b"unknown mode", "text/plain")

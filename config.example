@@ -174,6 +174,8 @@
 # spoke and no suggestion came, the page says so and shows a "Switch AI
 # model" button. 0: never. Default: 5.
 #MEETING_COPILOT_SILENT_ROUNDS=5
+# ...and only once no suggestion came for this many seconds. Default: 120.
+#MEETING_COPILOT_SILENT_S=120
 # The models that button goes through, in order (back to the first after the
 # last), each time with a fresh AI process without the earlier conversation.
 # MODEL is where it starts (put first when it is not in the list). Until a restart.
@@ -299,8 +301,12 @@
 #MEETING_COPILOT_QUESTION_WORD=pergunta
 # Own transcription: when Muesli stops writing during a meeting, the copilot page on this
 # Mac records the microphone and a transcription server turns it into lines (see README,
-# "Own transcription"). auto: only if Muesli stops; always; off. The page's ⚙ overrides it.
+# "Own transcription"). auto: only if Muesli stops; always; first (own lines go in at once,
+# Muesli's only fill the gaps: for a Muesli that runs late); off. The page's ⚙ overrides it.
+# Any copilot page can also record its own device's microphone ("Use this iPad's microphone").
 #MEETING_COPILOT_OWN_TRANSCRIPTION=auto
+# Voices told apart by sound in the own transcription ("Voice 1", "Voice 2"...). Default: 1.
+#MEETING_COPILOT_OWN_SPEAKERS=1
 # The command that starts the transcription server (tools/asr). Empty: none.
 #MEETING_COPILOT_ASR=ssh myserver docker exec -i copilot-asr python3 /app/asr_server.py
 # Seconds with no new Muesli line in a live meeting before Muesli counts as stopped.

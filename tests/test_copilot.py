@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 import urllib.error
@@ -155,6 +156,25 @@ class Logic(unittest.TestCase):
         self.assertEqual(copilot.check_warnings(m, {"talks_too_much"}, {"monologue"})["kind"], "few_questions")
         self.assertIsNone(copilot.check_warnings(m, set(), {"monologue", "talks_too_much", "few_questions", "fast"}))
         self.assertIsNone(copilot.check_warnings({}, set(), set()))
+        # 0.34.0: one microphone (nobody but "You", or voices told apart by sound): no talk-time rules
+        self.assertEqual(copilot.check_warnings(dict(m, solo=True), set(), set())["kind"], "fast")
+        line = lambda who, a, b: {"who": who, "start": a, "end": b, "text": "x"}
+        self.assertTrue(copilot.compute_metrics([line("You", 0, 200)])["solo"])
+        self.assertTrue(copilot.compute_metrics([line("Voice 1", 0, 5), line("Voice 2", 5, 9)])["solo"])
+        self.assertFalse(copilot.compute_metrics([line("Voice 1", 0, 5), line("Others", 5, 9)])["solo"])
+        self.assertFalse(copilot.compute_metrics([line("Others", 0, 5), line("You", 5, 900)])["solo"])
+
+    def test_silent_notice_needs_rounds_and_time(self):
+        old = copilot.S
+        copilot.S = copilot.Settings({"MEETING_COPILOT_SILENT_ROUNDS": "5", "MEETING_COPILOT_SILENT_S": "120"})
+        try:
+            e = types.SimpleNamespace(silent=5, silent_since=1000.0)
+            self.assertFalse(copilot.silent_shown(e, 1030.0))   # 5 empty rounds in 30 s: a normal pause
+            self.assertTrue(copilot.silent_shown(e, 1121.0))
+            e.silent = 4
+            self.assertFalse(copilot.silent_shown(e, 2000.0))
+        finally:
+            copilot.S = old
 
     def test_transcript_before_and_new(self):
         lines = [line(1, "Others", 0, 5, "old"), line(2, "You", 6, 9, "new one")]
@@ -6838,8 +6858,8 @@ class Live(unittest.TestCase):
     def test_silent_ai_notice_and_switch_model_button(self):
         # the first model answers empty lists every round; after SILENT_ROUNDS of them with new speech the page
         # says so, and "Switch AI model" starts a fresh process with the next model, which answers again
-        self.start(MEETING_COPILOT_SILENT_ROUNDS="2", MEETING_COPILOT_MODELS="sonnet, opus,haiku",
-                   FAKE_CLAUDE_SILENT_MODEL="sonnet")
+        self.start(MEETING_COPILOT_SILENT_ROUNDS="2", MEETING_COPILOT_SILENT_S="0",
+                   MEETING_COPILOT_MODELS="sonnet, opus,haiku", FAKE_CLAUDE_SILENT_MODEL="sonnet")
         m = self.state()["ai_model"]
         self.assertEqual((m["current"], m["next"], m["silent_min"], m["show"]), ("sonnet", "opus", 2, False))
         self.speak()
@@ -6849,7 +6869,7 @@ class Live(unittest.TestCase):
         st = self.state()
         self.assertGreaterEqual(st["ai_model"]["silent"], 2)
         self.assertEqual(st["say"], [])
-        self.assertIn("for 2 rounds in a row while people spoke", self.log())
+        self.assertIn("for 2 rounds in a row (", self.log())
         pid = self.spawns()[-1]["pid"]
         self.assertEqual(self.post("/model", {"from": "haiku"}), 409)      # not the model now: nothing changes
         self.assertEqual(self.post("/model", {"from": 3}), 409)
@@ -8208,6 +8228,75 @@ class OwnTranscription(unittest.TestCase):
         self.assertTrue(self.own.active)
         self.assertEqual([f["text"] for f in copilot.E.lines], ["hello", "Muesli missed this"])
 
+    def test_device_microphone_goes_first_and_muesli_fills_the_gaps(self):
+        # 0.34.0: a tablet next to the phone call turns its own microphone on; its lines go in at once, a late
+        # Muesli line already covered is left out, and only that page may send audio
+        self.muesli("hello", spoken=self.t - 150)
+        self.assertFalse(self.own.set_device("pg1", "iPad", True, 99))          # not the live meeting
+        self.assertTrue(self.own.set_device("pg1", "iPad", True, 7))
+        self.at(1)
+        self.at(1)
+        self.assertTrue(self.own.capture and self.own.active)
+        self.assertEqual(self.own.public()["device"], "pg1")
+        eng = FakeEngine.made[-1]
+        self.assertEqual(self.own.audio("mac", 0, self.t * 1000, b"x", "macpage"), (409, "off"))
+        self.assertEqual(self.own.audio("abc", 0, self.t * 1000, b"x", "pg1"), (200, "ok"))
+        eng.on_text("from the iPad", self.t - 2, self.t - 1, "Parakeet", 1)
+        last = copilot.E.lines[-1]
+        self.assertEqual((last["text"], last["who"]), ("from the iPad", "Voice 2"))
+        self.t += 60
+        self.muesli("same speech, a minute late", spoken=self.t - 61)             # held by the own line
+        self.assertEqual(copilot.E.lines[-1]["text"], "from the iPad")
+        self.assertTrue(self.own.active)                                          # still first
+        self.assertIn("1 late lines left out", self.own.public()["status"])
+        self.muesli("said while the iPad heard nothing", spoken=self.t - 30)      # a gap: Muesli fills it
+        self.assertEqual(copilot.E.lines[-1]["text"], "said while the iPad heard nothing")
+        eng.on_text("short", self.t - 0.6, self.t - 0.2, "Parakeet", None)       # too short for a voice: the last
+        self.assertEqual(copilot.E.lines[-1]["who"], "Voice 2")
+        self.at(1)
+        self.assertIn("no audio from the iPad", self.own.public()["status"])
+        self.assertTrue(self.own.set_device("other", "", False, None))           # another page's off is ignored
+        self.assertEqual(self.own.device, "pg1")
+        self.assertTrue(self.own.set_device("pg1", "", False, None))
+        self.at(1)
+        self.assertFalse(self.own.capture)                                        # auto, Muesli writing: off
+
+    def test_device_that_goes_away_lets_go_and_works_with_the_setting_off(self):
+        copilot.S.own_mode = "off"
+        self.assertTrue(self.own.set_device("pg1", "iPad", True, 7))
+        self.at(1)
+        self.at(1)
+        self.assertTrue(self.own.capture and self.own.active)
+        self.assertNotEqual(self.own.public()["status"], "Off")
+        self.assertEqual(self.own.public()["mode"], "off")                        # the ⚙ choice is unchanged
+        self.at(copilot.OWN_DEVICE_GONE_S)                                        # no audio from it
+        self.assertEqual(self.own.device, "")
+        self.at(1)
+        self.assertFalse(self.own.capture)
+
+    def test_first_mode_never_doubles_a_line_muesli_wrote_first(self):
+        copilot.S.own_mode = "first"
+        self.at(1)
+        self.at(1)
+        eng = FakeEngine.made[-1]
+        self.own.audio("abc", 0, self.t * 1000, b"x", "macpage")
+        self.muesli("Muesli was faster", spoken=self.t - 1)
+        eng.on_text("Muesli was faster", self.t - 2, self.t - 1, "Parakeet")
+        self.assertEqual([f["text"] for f in copilot.E.lines], ["Muesli was faster"])
+
+    def test_first_mode_takes_own_lines_at_once(self):
+        copilot.S.own_mode = "first"
+        self.muesli("hello", spoken=self.t)
+        self.at(1)
+        self.at(1)
+        self.assertTrue(self.own.capture and self.own.active)
+        eng = FakeEngine.made[-1]
+        self.own.audio("abc", 0, self.t * 1000, b"x", "macpage")
+        eng.on_text("fast", self.t - 2, self.t - 1, "Parakeet")
+        self.assertEqual((copilot.E.lines[-1]["text"], copilot.E.lines[-1]["who"]), ("fast", "You"))
+        self.muesli("same words, late", spoken=self.t - 1.5)
+        self.assertEqual(copilot.E.lines[-1]["text"], "fast")
+
     def test_read_errors_count_as_stopped(self):
         self.muesli("hello")
         self.own.read_failed("disk I/O error")
@@ -8298,6 +8387,25 @@ class PageSettings(unittest.TestCase):
         self.assertTrue(any("OWN_TRANSCRIPTION" in n for n in s.notices))
 
 
+class Speakers(unittest.TestCase):
+    """0.34.0: voices told apart by their voice prints, online (the server's --speakers)."""
+
+    def test_groups_close_prints_and_starts_new_voices(self):
+        sp = asr_server.Speakers(0.6)
+        a, b = [1.0, 0.1, 0.0], [0.0, 0.2, 1.0]
+        self.assertIsNone(sp.assign(a, 0.5))            # too short to start the first voice
+        self.assertEqual(sp.assign(a, 3.0), 0)
+        self.assertEqual(sp.assign([0.9, 0.2, 0.1], 3.0), 0)
+        self.assertEqual(sp.assign(b, 3.0), 1)
+        self.assertEqual(sp.assign([0.1, 0.1, 0.9], 0.5), 1)   # short: the nearest voice, never a new one
+        self.assertEqual(len(sp.sums), 2)
+
+    def test_deepgram_speaker_is_the_majority_of_words(self):
+        alt = {"words": [{"speaker": 1}, {"speaker": 0}, {"speaker": 1}, {"word": "x"}]}
+        self.assertEqual(copilot.deepgram_speaker(alt), 1)
+        self.assertIsNone(copilot.deepgram_speaker({"words": []}))
+
+
 class Segmenter(unittest.TestCase):
     """0.28.0: the server cuts the audio into pieces of about 3 s, at quiet moments; silence goes nowhere."""
 
@@ -8364,7 +8472,8 @@ class DeepgramClient(unittest.TestCase):
                 data += c.recv(n - len(data))
             got["audio"] = bytes(x ^ mask[i % 4] for i, x in enumerate(data))
             msg = json.dumps({"type": "Results", "is_final": True, "start": 1.5, "duration": 2.0,
-                              "channel": {"alternatives": [{"transcript": "olá mundo"}]}}).encode()
+                              "channel": {"alternatives": [{"transcript": "olá mundo",
+                                                            "words": [{"speaker": 1}, {"speaker": 1}]}]}}).encode()
             c.sendall(bytes([0x81, 126]) + struct.pack(">H", len(msg)) + msg)   # a 16-bit length, as most results
             time.sleep(0.5)
             c.close()
@@ -8383,7 +8492,8 @@ class DeepgramClient(unittest.TestCase):
         finally:
             copilot.S = old
             srv.close()
-        self.assertEqual(texts[0], ("olá mundo", 101.5, 103.5, "Deepgram"))
+        self.assertEqual(texts[0], ("olá mundo", 101.5, 103.5, "Deepgram", 1))
+        self.assertIn("diarize=true", got["head"])
         self.assertEqual(got["audio"], b"webm-bytes")
         self.assertIn("Authorization: Token secret-key", got["head"])
         self.assertIn("model=nova-3", got["head"])

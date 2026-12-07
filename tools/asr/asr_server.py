@@ -11,12 +11,18 @@ python3 /app/asr_server.py`. Nothing listens on a port. It talks through stdin/s
   out (stdout): one JSON object per line
         {"ready": true, "load_s": 2.1}                       the model is loaded
         {"text": "...", "t0": 12.0, "t1": 15.1, "stream": 1, "decode_s": 0.31}   one piece of speech;
-                                                             t0/t1: seconds from the start of that recording
+                                                             t0/t1: seconds from the start of that recording;
+                                                             "speaker": 0, 1... with --speakers
         {"error": "..."}
 
 The audio is cut into pieces of about 3 s, at a quiet moment when there is one (a short pause ends a piece
 early; a long stretch of speech is cut at its quietest 100 ms between 2.5 and 4 s). Never a whole file: one
 long piece runs the model out of memory. Silence is not sent to the model.
+
+`--speakers`: tell voices apart by their sound, when the speaker model (ASR_SPEAKER_MODEL) is there. Each piece
+gets a voice print (one small model, about 0.1 s per piece on one core); a piece close enough to a voice already
+heard (cosine >= ASR_SPEAKER_THRESHOLD) is that voice, else a new one. Kept for the whole capture, across
+recordings. Without the model the lines simply have no "speaker".
 
 `--check`: the model files are there and ffmpeg runs (does not load the model). `--file x.wav`: transcribe a
 file in the same pieces and print the lines (for a test on the server).
@@ -38,6 +44,55 @@ RATE = 16000
 FRAME = RATE // 10                 # 100 ms
 MODEL_DIR = os.environ.get("ASR_MODEL_DIR", "/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8")
 THREADS = int(os.environ.get("ASR_THREADS", "3"))
+SPEAKER_MODEL = os.environ.get("ASR_SPEAKER_MODEL", "/models/wespeaker_en_voxceleb_resnet34.onnx")
+SPEAKER_THRESHOLD = float(os.environ.get("ASR_SPEAKER_THRESHOLD", "0.6"))
+SPEAKER_MIN_S = 1.0     # a shorter piece has too little voice to start a new speaker (it joins the nearest)
+SPEAKER_MAX = 8
+
+
+class Speakers:
+    """Online grouping of voice prints: each one joins the nearest known voice (cosine of the running mean) when
+    it is close enough, else starts a new voice. Pure Python, so the tests run it without the model."""
+
+    def __init__(self, threshold: float = SPEAKER_THRESHOLD) -> None:
+        self.threshold = threshold
+        self.sums: list[list[float]] = []
+
+    @staticmethod
+    def _unit(v):
+        n = math.sqrt(sum(x * x for x in v)) or 1.0
+        return [x / n for x in v]
+
+    def assign(self, emb, seconds: float) -> int | None:
+        e = self._unit(emb)
+        best, k = -2.0, None
+        for i, c in enumerate(self.sums):
+            sim = sum(a * b for a, b in zip(e, self._unit(c)))
+            if sim > best:
+                best, k = sim, i
+        if k is not None and (best >= self.threshold or seconds < SPEAKER_MIN_S or len(self.sums) >= SPEAKER_MAX):
+            self.sums[k] = [a + b for a, b in zip(self.sums[k], e)]
+            return k
+        if seconds < SPEAKER_MIN_S:
+            return None
+        self.sums.append(list(e))
+        return len(self.sums) - 1
+
+
+def load_speaker_model():
+    """The voice print model, or None when it is not there."""
+    if not os.path.exists(SPEAKER_MODEL):
+        return None
+    import sherpa_onnx
+    return sherpa_onnx.SpeakerEmbeddingExtractor(
+        sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=SPEAKER_MODEL, num_threads=1))
+
+
+def voice_print(ex, samples) -> list[float]:
+    st = ex.create_stream()
+    st.accept_waveform(RATE, [x / 32768.0 for x in samples])
+    st.input_finished()
+    return list(ex.compute(st))
 
 
 def rms(samples) -> float:
@@ -196,14 +251,21 @@ def read_pcm(proc: subprocess.Popen, seg: Segmenter, stream: int, pieces: queue.
         pieces.put((stream, last))
 
 
-def serve() -> int:
+def serve(speakers: bool = False) -> int:
     t = time.time()
     try:
         rec = load_model()
     except Exception as ex:
         emit({"error": f"model: {ex}"})
         return 1
-    emit({"ready": True, "load_s": round(time.time() - t, 2)})
+    voices, ex_sp = None, None
+    if speakers:
+        try:
+            ex_sp = load_speaker_model()
+            voices = Speakers() if ex_sp is not None else None
+        except Exception as ex:
+            emit({"error": f"speaker model: {ex} (lines go without a speaker)"})
+    emit({"ready": True, "load_s": round(time.time() - t, 2), "speakers": voices is not None})
     pieces: queue.Queue = queue.Queue()
 
     def work() -> None:
@@ -219,8 +281,16 @@ def serve() -> int:
                 emit({"error": f"decode: {ex}"})
                 continue
             if text:
-                emit({"text": text, "t0": round(t0, 2), "t1": round(t1, 2), "stream": stream,
-                      "decode_s": round(time.time() - t, 3)})
+                out = {"text": text, "t0": round(t0, 2), "t1": round(t1, 2), "stream": stream,
+                       "decode_s": round(time.time() - t, 3)}
+                if voices is not None:
+                    try:
+                        k = voices.assign(voice_print(ex_sp, samples), len(samples) / RATE)
+                        if k is not None:
+                            out["speaker"] = k
+                    except Exception as ex:
+                        emit({"error": f"speaker: {ex}"})
+                emit(out)
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
@@ -295,4 +365,4 @@ if __name__ == "__main__":
         sys.exit(check())
     if "--file" in sys.argv:
         sys.exit(run_file(sys.argv[sys.argv.index("--file") + 1]))
-    sys.exit(serve())
+    sys.exit(serve("--speakers" in sys.argv))

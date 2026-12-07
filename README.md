@@ -6,7 +6,9 @@ A live meeting copilot for macOS. While a meeting is recording in the [Muesli](h
 - **Corrections**: something said that looks wrong, contradicts an earlier statement, has an inconsistent number, or is a commitment with no owner or deadline.
 - **Goals**: you type the meeting's goals; they get checked off as the conversation covers them.
 - **Relevant facts** (optional): looked up in folders of notes you choose and/or MCP tools you allow.
-- **Warnings** (no AI): long monologue, talking most of the last 5 minutes, few questions, speaking too fast.
+- **Warnings** (no AI): long monologue, talking most of the last 5 minutes, few questions, speaking too fast. The
+  first three only when someone else was heard: with one microphone for the whole room (every line "You") or
+  voices told apart by sound, they say nothing.
 
 The AI runs through `claude -p` (Claude Code), so it uses your Claude Code login. Suggestions about every 25 s, fact search about every 45 s (with a TypeSafe key an answer takes about 1-5 s instead of 10-19 s: see [Fast fact search](#fast-fact-search)).
 
@@ -206,7 +208,8 @@ Every key:
 | `MEETING_COPILOT_ASSIST_S`, `_DATA_S`, `_POLL_S` | `25`, `45`, `5` | Intervals in seconds. `POLL_S` is the longest wait between two reads of Muesli: the copilot looks at Muesli's database files every 0.1 s and reads at once when Muesli writes |
 | `MEETING_COPILOT_ASSIST_LINE_S` | `ASSIST_S` | Seconds since the last suggestions round started before a new transcript line starts the next one (`0`: as soon as the line arrives, or right after the round running). `ASSIST_S` still spaces the rounds a new screen or camera frame starts alone |
 | `MEETING_COPILOT_PERSISTENT_AI` | `1` | `1`: one kept-open `claude` process per meeting for the suggestions (see "The kept-open AI process"). `0`: a new `claude -p` per round |
-| `MEETING_COPILOT_SILENT_ROUNDS` | `5` | "AI silent" notice on the page: after this many suggestions rounds in a row where people spoke and no suggestion came (empty lists, an answer that was not JSON, or a failed round; apart from the slow-AI signs), the page says so and shows "Switch AI model". `0`: never |
+| `MEETING_COPILOT_SILENT_ROUNDS` | `5` | "AI silent" notice on the page: after this many suggestions rounds in a row where people spoke and no suggestion came (empty lists, an answer that was not JSON, or a failed round; apart from the slow-AI signs), and `SILENT_S` since the first of them, the page says so and shows "Switch AI model". `0`: never |
+| `MEETING_COPILOT_SILENT_S` | `120` | ... and only once no suggestion came for this long. Rounds run every few seconds, so 5 empty rounds alone is a normal pause: in a 25-minute meeting with suggestions every 8 s (median, 64 s at most) the rounds-only rule still fired 16 times |
 | `MEETING_COPILOT_MODELS` | `sonnet,opus,haiku` | The models "Switch AI model" goes through, in order, back to the first after the last. Each switch starts a fresh suggestions process with the next model, without the earlier conversation (seeded with the goals and the recent transcript, as after any replacement). `MEETING_COPILOT_MODEL` is where it starts. Until a restart; the fact search keeps its model, and Look too unless `MEETING_COPILOT_LOOK_FAST_MODEL` is empty (then it follows `MODEL`) |
 | `MEETING_COPILOT_AI_FIRST_BYTE_S`, `_AI_ROUND_S` | `6`, `10` | Watchdog of a suggestions round on the kept-open process: seconds to the API's first byte, and to the answer |
 | `MEETING_COPILOT_REMOTE` | empty (off) | The command that starts `claude` on another machine, e.g. `ssh myserver docker exec -i copilot-ai claude`: the AI calls run there, and here while it does not answer. See [Run the AI on a server](#run-the-ai-on-a-server) |
@@ -550,13 +553,17 @@ list, tagged *answer*, with your question above it.
   how long each one took after it was said (`ask: spoken question answered 2.4 s after it was said`; the question
   itself is not logged).
 
-## Own transcription (when Muesli stops)
+## Own transcription (when Muesli stops, or runs late)
 
-Muesli sometimes stops writing in the middle of a meeting (a `disk I/O error`, a stuck transcriber). The copilot
-can then transcribe the Mac's microphone itself, so the AI never goes without text. The **⚙** on the page sets it:
+Muesli sometimes stops writing in the middle of a meeting (a `disk I/O error`, a stuck transcriber), and on a busy
+Mac it can fall minutes behind (its lines reached the copilot 2-3 minutes after they were said in one meeting on an
+8 GB Mac). The copilot can then transcribe a microphone itself, so the AI never goes without text and gets it in
+seconds. The **⚙** on the page sets it:
 
-- **Own transcription:** *Only if Muesli stops* (the default), *Always*, or *Off*. `MEETING_COPILOT_OWN_TRANSCRIPTION`
-  (`auto`, `always`, `off`) is the default; the ⚙ choice is saved on the Mac and wins until that config line changes.
+- **Own transcription:** *Only if Muesli stops* (the default), *Always*, *First*, or *Off*.
+  `MEETING_COPILOT_OWN_TRANSCRIPTION` (`auto`, `always`, `first`, `off`) is the default; the ⚙ choice is saved on
+  the Mac and wins until that config line changes. *First*: the own lines go in as soon as they come, and a Muesli
+  line goes in only when no own line already covers its time (Muesli late, or the recording stopped).
   The ⚙ also shows what is going on: `Muesli is writing · backup ready`, `Muesli silent for 0:31 · own
   transcription writing (Parakeet)`, `open this page in Chrome on the Mac`, and so on, with the delay from
   speech to text.
@@ -576,8 +583,31 @@ How it works:
 - **It hears the room, not the call.** It is the Mac's microphone: with headphones, only your voice; on the
   speakers, also the other side, as far as the microphone picks it up. The other people of a Zoom/Meet call
   are not captured from the app's audio.
-- **The page must be open in Chrome on the Mac.** The first time Chrome asks for the microphone ("Allow while
-  visiting the site"). A phone page shows the status but never records.
+- **The page must be open in Chrome on the Mac**, unless a device's own microphone is on (below). The first time
+  Chrome asks for the microphone ("Allow while visiting the site").
+- **Use this device's microphone.** During a live meeting every copilot page (iPad, phone, the Mac itself) has a
+  **Use this iPad's microphone** button (iPhone's, phone's, Mac's...): that page records its own microphone and
+  sends it to the same transcription server, and its lines go first, as with *First*, while Muesli only fills the
+  gaps. For a call on the phone with Muesli on the Mac hearing only the room: put the page on a tablet near you and
+  tap the button. Keep that page open, in front, with the screen on (the page keeps it on while the meeting is
+  live); a page in the background or a locked screen sends nothing, and the ⚙ says `no audio from the iPad`.
+  After 90 s with no audio from it the device's microphone counts as off and the Mac's page may record again. The
+  page needs a secure address (the LAN `https://` address or a tunnel, as for the camera). A phone that is itself
+  in a call cannot record: iOS gives the microphone to the call. One page records at a time; the button on any
+  page shows which one. In iOS/iPadOS Safari recording needs version 18.4 or later (WebM/Opus).
+- **Voices told apart by sound.** One microphone for the whole room hears everyone as one speaker. With
+  `MEETING_COPILOT_OWN_SPEAKERS=1` (the default) the server gives each piece of speech a voice print (a 26 MB model,
+  about 0.1 s per piece on one core, about 100-150 MB more memory while it records) and groups the pieces by voice:
+  the lines say `Voice 1`, `Voice 2`... and the AI is told what that means. Deepgram does the same with
+  `diarize=true`. In our test (two different synthetic voices, 15 pieces of 1-4 s) a man and a woman and two
+  different women were all told apart with no mistake; two voices made from the same synthetic voice were not
+  (one voice for both). A piece where two people speak goes to one of them, and very similar voices merge. The
+  copilot does not know which voice is you, so the talk-time warnings stay quiet. `ASR_SPEAKER_THRESHOLD` on the
+  server (0.6) is how close a piece must be to a known voice to be that voice. A server without the model (an
+  older `tools/asr` image) just sends lines without a voice. Voices are told apart only while the own lines lead
+  (*First* or a device's microphone); as the backup of a stalled Muesli the microphone is yours and its lines stay
+  `You`. The numbers hold for one capture on the server; with Deepgram they start again with each new recording
+  (after a lost piece of audio), so `Voice 1` can become another person.
 - **The engine.** `MEETING_COPILOT_ASR` is the command that starts the transcription server, for example
   `ssh myserver docker exec -i copilot-asr python3 /app/asr_server.py` (the same ssh connection sharing as
   `REMOTE`; nothing listens on a port). `tools/asr/` has its container: Parakeet TDT 0.6B v3 (int8, 25
@@ -608,7 +638,7 @@ image is about 1.6 GB with the model). It has no network, a 1.6 GB memory cap (`
 there (the copilot runs it every 10 min while nothing records, for `backup ready`); `--file x.wav` transcribes a
 file in the same pieces.
 
-## Open microphone
+## Open microphone (keep Muesli's microphone in use)
 
 Muesli warns "signal lost" (and a future auto-stop could end the recording) when no app uses the microphone. With
 no call app open, a live meeting gets an **Open microphone** button: the copilot page **on this Mac** (in Chrome)

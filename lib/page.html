@@ -45,13 +45,14 @@
   .x { float: right; background: none; color: var(--dim); padding: 0 4px; }
   #ai { display: none; }
   #ai.ask { background: var(--say); color: var(--bg); font-weight: 600; }
-  #screen, #camera, #look, #mic { display: none; }
+  #screen, #camera, #look, #mic, #devmic { display: none; }
   #campanel { display: none; gap: 12px; align-items: flex-start; flex-wrap: wrap; padding: 0 16px 8px; color: var(--dim); font-size: 12px; }
   #camv { max-width: 220px; max-height: 140px; border: 2px solid #ff9a9a; border-radius: 6px; background: #000; }
   #campanel .on { color: #ff9a9a; font-weight: 600; }
   #micmsg { display: none; margin: 8px 16px 0; color: var(--dim); font-size: 12px; }
-  #micmsg.warn { color: var(--corr); }
-  #screen.on, #camera.on, #look.on, #mic.on { background: #3a1214; color: #ff9a9a; font-weight: 600; }
+  #micmsg.warn, #devmsg.warn { color: var(--corr); }
+  #devmsg { display: none; margin: 8px 16px 0; color: var(--dim); font-size: 12px; }
+  #screen.on, #camera.on, #look.on, #mic.on, #devmic.on { background: #3a1214; color: #ff9a9a; font-weight: 600; }
   #look:not(.on) { background: var(--data); color: var(--bg); font-weight: 600; }
   #looksec { display: none; margin: 12px 16px 0; }
   #looksec h2 { color: var(--data); }
@@ -103,6 +104,7 @@
   <button id="screen" title="Send the meeting window to the AI every 30 s or so, for this meeting only"></button>
   <button id="camera" title="Send frames from this phone's camera to the AI for this meeting, until you stop it"></button>
   <button id="look" title="Point this phone's camera at something (the Mac screen, a paper) and get insights and answers about it; no meeting needed"></button>
+  <button id="devmic" title="Transcribe the meeting from this device's own microphone (sent to the copilot's transcription server); its lines come in seconds and go before Muesli's"></button>
   <button id="mic" title="Hold this Mac's microphone open (nothing is recorded or sent) so Muesli keeps an app on it when no call app is open; closes when the Muesli recording ends"></button>
   <button id="pair" title="Show a code to log in another browser or device">Pair a device</button>
   <button id="gearbtn" title="Settings" aria-label="Settings" aria-expanded="false">⚙</button>
@@ -115,6 +117,7 @@
 </div>
 
 <div id="micmsg" role="status"></div>
+<div id="devmsg" role="status"></div>
 
 <section id="gear" aria-label="Settings">
   <h2>Settings</h2>
@@ -270,7 +273,7 @@ async function refresh(wait) {
     document.getElementById("goalsTxt").value = (e.goals || []).map(x => x.text).join("\n");
   }
   document.getElementById("lines").innerHTML = (e.lines || []).slice(-3).map(f =>
-    `<div>${f.who === "You" ? "You" : "Others"}${f.src === "own" ? " (own)" : ""}: ${esc(f.text)}</div>`).join("") +
+    `<div>${f.who === "You" || /^Voice \d+$/.test(f.who) ? esc(f.who) : "Others"}${f.src === "own" ? " (own)" : ""}: ${esc(f.text)}</div>`).join("") +
     (e.errors || []).map(x => `<div style="color:var(--warn)">${esc(x)}</div>`).join("");
   return true;
 }
@@ -456,7 +459,7 @@ const MIC_TEXT = {
 };
 function micUI(e) {
   const m = e.mic || {}, b = document.getElementById("mic"), t = document.getElementById("micmsg");
-  b.style.display = m.enabled && (m.show || m.on) ? "inline-block" : "none";
+  b.style.display = m.enabled && (m.show || m.on) && (onMac || m.on || !devMicPossible(e)) ? "inline-block" : "none";
   b.className = m.on ? "on" : "";
   if (!micMsg) b.textContent = m.on ? "Microphone on · close" : "Open microphone";
   const row = m.on ? MIC_TEXT[m.state] : null;
@@ -638,7 +641,7 @@ function ownRecord() {
       if (own.id !== id) return;
       let r = null, why = "";
       try {
-        r = await fetch(`/own/audio?stream=${id}&seq=${seq}&start=${start}`, { method: "POST", headers: { "Content-Type": "audio/webm" }, body: ev.data });
+        r = await fetch(`/own/audio?stream=${id}&seq=${seq}&start=${start}&page=${pageId}`, { method: "POST", headers: { "Content-Type": "audio/webm" }, body: ev.data });
         why = r.ok ? "" : await r.text();
       } catch { why = "network"; }
       if (own.id !== id || !why) return;
@@ -667,6 +670,44 @@ async function ownOpen() {
   }
   own.busy = false;
 }
+// ---- this device's microphone: any page (a tablet next to the phone call, the phone itself, the Mac) can
+// record its own microphone for the live meeting; the copilot then takes its lines first (Muesli fills gaps)
+// one id per page load (a duplicated tab copies sessionStorage, so it is not kept there): a reloaded page is a new
+// one, and the copilot lets go of the old one's microphone when its audio stops
+const pageId = Math.random().toString(36).slice(2, 12);
+const deviceName = (() => {
+  const ua = navigator.userAgent;
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/Android/.test(ua)) return "phone";
+  return onMac ? "Mac" : "device";
+})();
+const devMicPossible = e => !!(e.live && (e.own || {}).engines && e.own.engines.length && camSecure);
+let devMsg = "";
+function devMicUI(e) {
+  const o = e.own || {}, b = document.getElementById("devmic"), t = document.getElementById("devmsg");
+  const mine = !!o.device && o.device === pageId;
+  b.style.display = devMicPossible(e) || mine ? "inline-block" : "none";
+  b.className = mine ? "on" : "";
+  if (!devMsg) b.textContent = mine ? `${deviceName} microphone on · stop` : `Use this ${deviceName}'s microphone`;
+  const other = o.device && !mine ? `The ${o.device_name || "other device"}'s microphone is transcribing.` : "";
+  const text = mine ? (own.denied ? "The microphone is blocked for this page: allow it in the site settings, then tap again." : (o.status || "")) : other;
+  t.style.display = text ? "block" : "none";
+  t.textContent = text;
+  t.className = mine && /failed|not answering|blocked|could not|no audio/.test(text) ? "warn" : "";
+}
+document.getElementById("devmic").onclick = async () => {
+  const o = last.own || {}, on = !(o.device && o.device === pageId);
+  if (on) { own.denied = false; own.retryAt = 0; }
+  let ok = false;
+  try { ok = (await post("/own", { device: on, page: pageId, name: deviceName, meeting: last.meeting ? last.meeting.id : null })).ok; } catch {}
+  if (!ok) {
+    devMsg = "did not work, try again";
+    document.getElementById("devmic").textContent = devMsg;
+    setTimeout(() => devMsg = "", 2500);
+  }
+  refresh();
+};
 let qwBusy = false;
 function ownUI(e) {
   const o = e.own || {};
@@ -683,8 +724,11 @@ function ownUI(e) {
   const q = document.getElementById("qword");
   if (!qwBusy && document.activeElement !== q) q.value = o.question_word || "";
   q.placeholder = o.question_word_default ? `default: ${o.question_word_default}` : "off";
-  // only the page on the Mac records, and only while the copilot asks for it
-  if (!(o.capture && onMac)) { if (own.stream || own.rec) ownStop(); own.denied = false; own.retryAt = 0; return; }
+  devMicUI(e);
+  // the page that records, only while the copilot asks for it: the device that turned its microphone on, else
+  // the page on the Mac
+  const mine = o.device ? o.device === pageId : onMac;
+  if (!(o.capture && mine)) { if (own.stream || own.rec) ownStop(); own.denied = false; own.retryAt = 0; return; }
   if (!own.stream && !own.busy && !own.denied && Date.now() >= own.retryAt) ownOpen();
 }
 document.getElementById("gearbtn").onclick = () => {
