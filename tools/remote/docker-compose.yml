@@ -16,6 +16,7 @@ services:
       - ./notes:/notes:ro       # the read-only copy of your search folders (sync-notes.sh)
       - ./claude-home:/home/node/.claude
       - ./mcp.template.json:/config/mcp.template.json:ro
+      - ./semantic-run:/semantic:ro   # the semantic search's socket (optional, see copilot-semantic below)
     # It shares the server: a hard memory cap (no swap, so a runaway is stopped, not slowed down) and CPUs.
     mem_limit: ${MEM_LIMIT:-1200m}
     memswap_limit: ${MEM_LIMIT:-1200m}
@@ -26,6 +27,31 @@ services:
       options: { max-size: "2m", max-file: "2" }
     # To reach an MCP server running in another container, join its network:
     # networks: [the-mcp-network]
+
+  # Optional: the semantic notes search (MEETING_COPILOT_SEMANTIC=1, "Hybrid notes search" in the README).
+  # Start it with: mkdir -p semantic-run semantic-data && chown 1000:1000 semantic-run semantic-data
+  #                docker compose --profile semantic up -d --build
+  copilot-semantic:
+    profiles: [semantic]
+    build: ./semantic
+    image: copilot-semantic:local
+    container_name: copilot-semantic
+    restart: unless-stopped
+    user: "1000:1000"           # the same user as copilot-ai (node), which connects to its socket
+    network_mode: none          # the model is in the image; nothing goes out
+    environment:
+      # the folders to embed, as seen in this container (an index of every note did worse: see the README)
+      SEMANTIC_ROOTS: ${SEMANTIC_ROOTS:-/notes}
+    volumes:
+      - ./notes:/notes:ro
+      - ./semantic-data:/data        # the index (about 30 MB for 25 000 chunks)
+      - ./semantic-run:/semantic     # its unix socket
+    mem_limit: ${SEMANTIC_MEM_LIMIT:-700m}
+    memswap_limit: ${SEMANTIC_MEM_LIMIT:-700m}
+    cpus: ${SEMANTIC_CPUS:-1}
+    logging:
+      driver: json-file
+      options: { max-size: "2m", max-file: "2" }
 # networks:
 #   the-mcp-network:
 #     external: true

@@ -623,6 +623,74 @@ page to open the microphone (a copilot page must be open in Chrome on the Mac).
   the page on the Mac closes, after 3 h (`MEETING_COPILOT_MIC_MAX_S`), or with the button.
 - `MEETING_COPILOT_MIC=0` hides the button.
 
+### Hybrid notes search
+
+With `MEETING_COPILOT_SEMANTIC=1` the notes search of a question typed on the page (Look off) is hybrid: the
+text search above plus a search by meaning, fused by rank. Off by default. It needs the remote text search
+(`REMOTE`, `REMOTE_PATHS`) and a small service on the server, `tools/remote/semantic/` (see below).
+
+- **The search by meaning:** `semantic_server.py` keeps
+  [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) (ONNX int8, CPU, fetched at
+  build time with a pinned revision and checksum) and an embedding index of the folders in `SEMANTIC_ROOTS`
+  in memory, and answers on a unix socket (no port, no network: the container runs with `network_mode: none`).
+  The notes are cut in chunks (runs of lines up to about 500 characters; a heading starts a new chunk; a longer
+  line is cut in 500-character windows).
+- **The fusion:** the server's text search takes its best 50 lines, asks the service for the 50 chunks closest
+  to the question and for the chunk that holds each of those lines, and fuses the two lists with reciprocal rank
+  fusion (score = sum of `1 / (60 + rank)`, equal weights). A line found by words goes to the AI as its whole
+  chunk instead of the 300-character window of the line; a line in a file the index does not cover is sent as
+  before. The best `FACT_SNIPPETS` (10) go in the message as `[1] wiki/page.md:12-15`.
+  Lines this Mac finds itself (files changed here in the last `FACT_RECENT_MIN` minutes) take the place their
+  words rank gives them.
+- **Fallback:** when the service is down, has no socket, answers an error or takes more than
+  `SEMANTIC_TIMEOUT_S` (1 s), the round uses the text search alone, as before, and the log says
+  `ask: semantic search off this round (...)` (at most once a minute).
+- **Fresh index:** every `SEMANTIC_REFRESH_S` (300) seconds the service embeds again only the files whose time
+  or size changed (a few seconds), replaces its index in memory in one step and writes it to disk into a new
+  folder renamed into place. The first start without an index builds it (about 15 minutes for 25 000 chunks on
+  2 CPUs). Files changed on the Mac since the last notes sync are still found by the text search.
+- **Scope:** only the question typed on the page uses it, not the fast fact search of a meeting round (not
+  measured there).
+
+Measured on the author's notes (07/12/2026; index of the wiki and one folder of notes for the copilot: 4 788
+files, 25 361 chunks, 31 MB on disk), with frozen question sets where the answer is in the notes. "Found" means
+the sentence with the answer is in the text sent to the AI, with 10 items:
+
+| | 101-question set (29 in the notes, used to tune) | 42-question set (16 in the notes, held out) |
+|---|---|---|
+| text search (before) | 24 of 29 | 10 of 16 |
+| hybrid | 26 of 29 | 15 of 16 |
+| found before, lost by the hybrid | 0 | 0 |
+
+The same numbers came out of the code in this repository, through the shipped request, on the server. On the
+held-out set, Haiku's final answer went from wrong ("not in the notes") to right in the 5 cases the hybrid
+found. Cost: about +12-17 ms a search (the question's embedding and the index lookup; the text search itself
+is 0.4-0.6 s). Memory: the service holds about 290 MB once loaded (model and index). Things that were measured
+and left out: a cross-encoder reranker (no case gained, one lost, about +1.4 s a search) and an index that also
+held the raw exports and digests (the search by meaning filled the 10 places with near-copies of the same facts:
+22 of 29 instead of 26). Questions whose answer is NOT in the notes (21 of them, 3 runs each, Haiku with the
+ask prompt): the text search made Haiku state an answer 0 times in 63, the hybrid 3 times in 63, all on one
+question where the whole chunk put a nearby number next to the question's word; the other 20 were answered "not
+in the notes" both ways. The sets are small (16 and 29 questions): read the numbers as a direction.
+
+**On the server:** `tools/remote/docker-compose.yml` has the service under the `semantic` profile:
+
+```
+mkdir -p semantic-run semantic-data && chown 1000:1000 semantic-run semantic-data
+SEMANTIC_ROOTS=/notes/wiki docker compose --profile semantic up -d --build
+```
+
+(Make the two folders first: docker would make them owned by root, and the service, user 1000, could not write
+its index or socket.) While a refresh embeds many changed files, a question may wait for the model longer than
+`SEMANTIC_TIMEOUT_S` and use the text search alone for that round. A line whose file changed since the last
+refresh (its lines moved) is sent as found, not as the index's old chunk.
+
+It runs as the same user as `copilot-ai` (which mounts its socket folder read-only), with its own memory cap
+(`SEMANTIC_MEM_LIMIT`, 700m) and one CPU. `SEMANTIC_ROOTS` lists the folders to embed, as the container sees
+them, separated by `:`. Then set `MEETING_COPILOT_SEMANTIC=1` on the Mac. `docker logs copilot-semantic`
+shows each refresh and the process memory; `docker exec copilot-semantic python3 /app/semantic_server.py query
+"text"` shows the 5 closest chunks.
+
 ## Run the AI on a server
 
 On a busy Mac every new `claude -p` can take more than 10 s just to start (in one meeting the Mac's load was

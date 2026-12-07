@@ -35,6 +35,8 @@ PER_FILE = 200            # lines taken from one file
 FILE_MAX_BYTES = 20_000_000
 PATH_WEIGHT = 1.0         # a word in the file or folder name counts this much of a word in the line
 POOL = 2                  # the remote machine sends n * POOL lines, so the Mac's own counts can still reorder
+SEM_K = 50                # hybrid search: the best SEM_K lines by words and SEM_K chunks by meaning are fused
+RRF_K = 60                # reciprocal rank fusion: an item's score is the sum of 1 / (RRF_K + rank) over the lists
 
 FOLD_CLASS = {"a": "[aáàâãä]", "e": "[eéèêë]", "i": "[iíìîï]", "o": "[oóòôõö]", "u": "[uúùûü]", "c": "[cç]",
               "n": "[nñ]"}
@@ -249,6 +251,72 @@ def add_contexts(cands: list[dict]) -> None:
             c["context"] = ctx[c["line"]]
 
 
+def semantic_ask(sock: str, req: dict, timeout: float) -> dict:
+    """One request to the semantic search service (tools/remote/semantic/semantic_server.py) on its unix
+    socket: one JSON line out, one back, all within timeout seconds. Raises OSError (no socket, refused, too
+    slow: socket.timeout is an OSError), ValueError (an unreadable answer) or RuntimeError (it answered an
+    error)."""
+    import socket
+    if not hasattr(socket, "AF_UNIX"):
+        raise OSError("no unix sockets here")
+    end = time.monotonic() + timeout
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(sock)
+        s.sendall(json.dumps(req, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+        buf = bytearray()
+        while not buf.endswith(b"\n"):
+            left = end - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("no answer in time")
+            s.settimeout(left)
+            part = s.recv(1 << 16)
+            if not part:
+                break
+            buf += part
+    finally:
+        s.close()
+    out = json.loads(bytes(buf))
+    if not isinstance(out, dict):
+        raise ValueError("not an object")
+    if "error" in out:
+        raise RuntimeError(str(out["error"])[:150])
+    return out
+
+
+def fuse(kw: list[dict], kw_chunks: list, sem: list[dict], n: int, k: int = RRF_K) -> list[dict]:
+    """Reciprocal rank fusion of the lines found by words (kw, best first; kw_chunks[i]: the index chunk that
+    holds kw[i], or None for a file the semantic index does not cover) and the chunks found by meaning (sem,
+    best first). A line found by words is delivered as its chunk (the whole chunk, not a window of the line), so
+    a chunk found both ways counts in both lists; a line with no chunk is delivered as today (the line and its
+    neighbours). The n best: [{path, lo, hi, text, score, kw, sem}] (kw / sem: the rank in each list, from 1,
+    or 0 when not in it)."""
+    items: dict = {}
+    for name, entries in (("kw", [(c, kw_chunks[i] if i < len(kw_chunks) else None) for i, c in enumerate(kw)]),
+                          ("sem", [(None, c) for c in sem])):
+        r = 0
+        for line, chunk in entries:
+            if chunk is not None:
+                key = ("c", int(chunk["id"]))
+                item = {"path": chunk["path"], "lo": int(chunk["lo"]), "hi": int(chunk["hi"]),
+                        "text": str(chunk["text"])}
+            else:
+                key = ("l", line["path"], line["line"])
+                item = {"path": line["path"], "lo": line["line"], "hi": line["line"],
+                        "text": line.get("context") or line["text"]}
+            if key in items and items[key][name]:
+                continue                     # the same chunk again in this list (two lines of one chunk)
+            r += 1
+            got = items.setdefault(key, {**item, "score": 0.0, "kw": 0, "sem": 0})
+            got[name] = r
+            got["score"] += 1.0 / (k + r)
+    best = sorted(items.values(), key=lambda it: (-it["score"], it["kw"] or 10 ** 6, it["sem"] or 10 ** 6))[:n]
+    for it in best:
+        it["score"] = round(it["score"], 6)
+    return best
+
+
 def remote_search(req: dict) -> dict:
     """What the remote machine does for one round: ripgrep over req["dirs"], the whole-word check, the counts,
     and the best n * POOL lines, each with the line above and below read from its file (ripgrep's --context
@@ -256,7 +324,9 @@ def remote_search(req: dict) -> dict:
     (seconds ripgrep may take), rg (its command, default rg on the PATH), exclude (files the Mac searches
     itself this round, its recent files: left out of the lines and the counts, so none counts twice).
     ripgrep's exit 2 with nothing printed is no line found plus a warning (a search folder missing there),
-    so one missing folder does not turn the remote search off."""
+    so one missing folder does not turn the remote search off.
+    req["semantic"] ({socket, q, timeout}, MEETING_COPILOT_SEMANTIC): the hybrid search, see fuse(); the
+    answer then also has "fused" (the best n * POOL items of the fusion) or "semantic_error"."""
     t0 = time.monotonic()
     terms, dirs = req["terms"], req["dirs"]
     rg = req.get("rg") or shutil.which("rg") or "rg"
@@ -271,12 +341,27 @@ def remote_search(req: dict) -> dict:
     if skip_files:
         hits = [h for h in hits if nfc(h[0]) not in skip_files]
     cands, counts = describe(hits, terms, dirs)
-    best = rank(cands, counts, len(hits), req.get("weights"), int(req.get("n") or 10) * POOL, dirs)
+    want = int(req.get("n") or 10) * POOL
+    sem_req = req.get("semantic")
+    best = rank(cands, counts, len(hits), req.get("weights"), max(want, SEM_K) if sem_req else want, dirs)
     add_contexts(best)
     for c in best:
         c.pop("score")
-    out = {"counts": counts, "total": len(hits), "hits": best, "rg_s": round(rg_s, 3),
-           "s": round(time.monotonic() - t0, 3)}
+    out = {"counts": counts, "total": len(hits), "hits": best[:want], "rg_s": round(rg_s, 3)}
+    if sem_req:
+        # hybrid search: the service's chunks by meaning, fused with the lines by words; when it is down or
+        # slow, the answer is the text search alone ("semantic_error" says why)
+        t1 = time.monotonic()
+        try:
+            got = semantic_ask(str(sem_req["socket"]), {
+                "q": str(sem_req.get("q") or ""), "k": SEM_K, "skip": req.get("skip") or [], "dirs": dirs,
+                "exclude": sorted(skip_files), "lines": [[c["path"], c["line"], c["text"]] for c in best]},
+                float(sem_req.get("timeout") or 1.0))
+            out["fused"] = fuse(best, list(got.get("lines") or []), list(got.get("sem") or []), want)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as ex:
+            out["semantic_error"] = f"{type(ex).__name__}: {ex}"[:200]
+        out["sem_s"] = round(time.monotonic() - t1, 3)
+    out["s"] = round(time.monotonic() - t0, 3)
     if warning:
         out["warning"] = warning
     return out
