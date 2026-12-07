@@ -6750,7 +6750,7 @@ def apply_section(old: str, block: str, mid: int) -> str | None:
     new_hash = re.search(r"hash=(\w+)", block).group(1)
     if mark:
         return None if mark.group(1) == new_hash else old[:mark.start()] + block + old[mark.end():]
-    legacy = re.search(r"^## Copilot\b.*?(?=^## |\Z)", old, re.S | re.M)
+    legacy = re.search(r"^## Copilot \(.*?(?=^## |\Z)", old, re.S | re.M)
     if legacy:
         return old[:legacy.start()] + block + ("\n" + old[legacy.end():] if old[legacy.end():].strip() else "")
     sep = "" if old.endswith("\n\n") or not old else ("\n" if old.endswith("\n") else "\n\n")
@@ -6835,7 +6835,7 @@ def mark_replaced(old: str, new: str, mid: int) -> bool:
     a, b = pat.sub("\0", old, 1), pat.sub("\0", new, 1)
     if a != old and a == b:
         return True
-    legacy = re.compile(r"^## Copilot\b.*?(?=^## |\Z)", re.S | re.M)
+    legacy = re.compile(r"^## Copilot \(.*?(?=^## |\Z)", re.S | re.M)
     a, b = legacy.sub("\0", old, 1), pat.sub("\0", new, 1)
     return a != old and a.rstrip("\n") == b.rstrip("\n")
 
