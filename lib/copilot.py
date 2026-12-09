@@ -1963,7 +1963,10 @@ def load_context() -> None:
             ai_for = None
         doc = d.get("doc")
         if isinstance(doc, dict) and isinstance(doc.get("path"), str):
-            ok = doc["path"] == "" or bool(S.prep_dir and doc_path(S.prep_dir, doc_rel(doc["path"])) == doc["path"])
+            # a doc under the prep folder counts even when it is missing now (a cloud folder not there yet at
+            # login): the page says "not found" until it comes back
+            ok = doc["path"] == "" or bool(S.prep_dir and doc["path"].lower().endswith(DOC_EXTS)
+                                           and _inside(doc["path"], os.path.realpath(S.prep_dir)))
             dm = doc.get("meeting")
             doc = {"path": doc["path"], "auto": doc.get("auto") is True, "why": str(doc.get("why") or "")[:300],
                    "meeting": dm if isinstance(dm, int) and not isinstance(dm, bool) else None} if ok else None
@@ -5951,9 +5954,14 @@ class DocText:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.path, self.sig, self.text, self.err = "", None, "", ""
+        self.want = ""   # the doc last picked: a slower read of another one (the 5 s check) is not kept
 
-    def load(self, path: str) -> bool:
-        """Reads the doc at path ("" = none) when it is new or changed. True when something changed."""
+    def load(self, path: str, pick: bool = True) -> bool:
+        """Reads the doc at path ("" = none) when it is new or changed. True when something changed. pick=False
+        (the periodic check): kept only while path is still the doc last picked."""
+        if pick:
+            with self.lock:
+                self.want = path
         if not path:
             with self.lock:
                 changed = bool(self.path or self.text or self.err)
@@ -5974,6 +5982,8 @@ class DocText:
         except OSError as ex:
             err = "not found" if isinstance(ex, FileNotFoundError) else f"unreadable ({type(ex).__name__})"
         with self.lock:
+            if path != self.want:
+                return False
             changed = (self.path, self.sig, self.text, self.err) != (path, sig, text, err)
             self.path, self.sig, self.text, self.err = path, sig, text, err
         if changed and err:
@@ -6003,8 +6013,10 @@ def doc_block(snap: tuple | None = None) -> str:
 
 
 def doc_sig(snap: tuple | None = None) -> tuple:
-    path, _, sig, _ = snap or DOC.get()
-    return (path, sig)
+    """What the kept-open process last saw of the doc: its path and text (a save that changes nothing, an
+    editor's autosave, does not send the doc again)."""
+    path, text, _, _ = snap or DOC.get()
+    return (path, hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16])
 
 
 def doc_public() -> dict:
@@ -6037,6 +6049,7 @@ def set_doc(path: str | None, auto: bool = False, why: str = "") -> None:
     print(f"{clock(now())} meeting doc: {what}" + (f" ({why})" if why else ""), flush=True)
     DOC.load(chosen)
     CHANGES.bump()
+    PREP_WAKE.set()
 
 
 def doc_folder_changed() -> None:
@@ -6096,10 +6109,12 @@ def parse_calendar(out: bytes | str) -> list[dict]:
             data = dec.raw_decode(text[m.start():])[0]
         except ValueError:
             continue
-        if isinstance(data, (dict, list)):
-            break
-    if not isinstance(data, (dict, list)):
-        raise ValueError("no JSON in the output")
+        if (isinstance(data, dict) and ("items" in data or "error" in data)) or \
+                (isinstance(data, list) and all(isinstance(x, dict) for x in data)):
+            break   # an event list (a notice like "[1] done" is JSON too, but not one)
+        data = None
+    if data is None:
+        raise ValueError("no JSON event list in the output")
     if isinstance(data, dict) and isinstance(data.get("error"), dict):
         raise ValueError(str(data["error"].get("message") or "error")[:200])
     items = data.get("items") if isinstance(data, dict) else data
@@ -6174,6 +6189,8 @@ def auto_doc() -> None:
         d, meeting = E.doc, E.meeting
     if d and not d.get("auto"):
         return
+    if meeting and d and d.get("path") and not d.get("recheck") and d.get("meeting") == meeting.get("id"):
+        return   # picked for this meeting: kept to its end (it may run past its calendar time)
     titles = calendar_titles(CAL.events, now(), S.calendar_soon_s, live=bool(meeting)) if S.calendar_cmd else []
     if meeting and meeting.get("title"):
         titles.append(str(meeting["title"]))
@@ -6206,7 +6223,7 @@ def prep_loop() -> None:
         try:
             with E.lock:
                 path = (E.doc or {}).get("path") or ""
-            if DOC.load(path):
+            if DOC.load(path, pick=False):
                 CHANGES.bump()
             fetched = False
             if S.calendar_cmd and S.prep_dir and (not CAL.at or _mono() - CAL.at >= S.calendar_s):

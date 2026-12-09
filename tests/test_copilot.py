@@ -8611,6 +8611,7 @@ class MeetingDoc(unittest.TestCase):
         self.assertEqual(copilot.calendar_titles(ev + [nxt], t, 900, live=True), ["Globex interview"])
         self.assertEqual(copilot.parse_calendar(b"[info] profile default\n" + out[out.index(b"{"):])[0]["title"],
                          "Globex interview")
+        self.assertEqual(copilot.parse_calendar(b"[1] done\n" + out[out.index(b"{"):])[0]["title"], "Globex interview")
         with self.assertRaises(ValueError):
             copilot.parse_calendar(b'{"error": {"code": 403, "message": "insufficient scopes"}}')
         with self.assertRaises(ValueError):
@@ -8643,6 +8644,13 @@ class MeetingDoc(unittest.TestCase):
         copilot.E.doc["recheck"] = True
         copilot.auto_doc()
         self.assertNotIn("recheck", copilot.E.doc)
+        # live: the doc picked for this meeting stays, even when the calendar points elsewhere later
+        copilot.E.meeting = {"id": 9, "title": "x"}
+        copilot.E.doc["meeting"] = 9
+        copilot.CAL.events = [{"title": "Globex interview", "start": t - 60, "end": t + 3600}]
+        copilot.auto_doc()
+        self.assertEqual(os.path.basename(copilot.E.doc["path"]), "acme-topics.md")
+        copilot.E.meeting = None
         copilot.E.doc["recheck"] = True
         copilot.CAL.events = []
         copilot.auto_doc()

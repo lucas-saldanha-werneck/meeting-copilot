@@ -781,7 +781,7 @@ function ownUI(e) {
 }
 // ---- meeting doc: the list comes from /docs (read when the list is opened or the folder changes); /state says
 // which doc is in use and why
-let docList = null, docDir = null, docBusy = false, prepBusy = false;
+let docList = null, docDir = null, docBusy = false, prepBusy = false, docErr = "";
 async function docLoad() {
   try { const r = await fetch("/docs"); if (r.ok) { const d = await r.json(); docList = d.docs || []; docDir = d.prep_dir; } } catch {}
   docUI(last);
@@ -804,12 +804,14 @@ function docUI(e) {
   if (d && !list.some(x => x.path === d.path)) list.unshift({ path: d.path });
   const auto = d && d.auto ? `Automatic: ${d.path}` : e.calendar ? "Automatic (calendar)" : "Automatic (meeting title)";
   const key = JSON.stringify([auto, list.map(x => x.path)]);
+  let rebuilt = false;
   if (sel.dataset.key !== key) {
     sel.dataset.key = key;
     sel.innerHTML = `<option value="auto">${esc(auto)}</option><option value="none">None</option>` +
       list.map(x => `<option value="f:${esc(x.path)}">${esc(x.path)}${x.mtime ? " · " + new Date(x.mtime * 1000).toLocaleDateString() : ""}</option>`).join("");
+    rebuilt = true;   // new options reset the choice shown: put the one in use back, focused or not
   }
-  if (document.activeElement !== sel) sel.value = cur;
+  if (rebuilt || document.activeElement !== sel) sel.value = cur;
   const bits = [];
   if (d) {
     bits.push(d.auto ? `picked by itself (${d.why || "name match"})` : "picked by you");
@@ -817,17 +819,18 @@ function docUI(e) {
     else if (d.chars) bits.push(d.long ? `${d.chars.toLocaleString()} characters: the AI reads its start every round and the fact search looks in all of it first` : "the AI reads all of it every round");
   } else if (!e.doc_manual_none) bits.push(docList && !docList.length ? "no Markdown files in the prep folder" : "no doc matches the meeting yet");
   if (e.calendar_msg) bits.push(e.calendar_msg);
+  if (docErr) bits.unshift(docErr);
   msg.textContent = bits.join(" · ");
-  msg.className = d && d.error || e.calendar_msg ? "warn" : "";
+  msg.className = docErr || d && d.error || e.calendar_msg ? "warn" : "";
 }
 document.getElementById("docsel").addEventListener("focus", () => docLoad());
 document.getElementById("ctx").addEventListener("toggle", ev => { if (ev.target.open) docLoad(); });
 document.getElementById("docsel").onchange = async ev => {
   const v = ev.target.value;
   const body = v === "auto" ? { auto: true } : v === "none" ? { path: "" } : { path: v.slice(2) };
-  let ok = false;
-  try { ok = (await post("/doc", body)).ok; } catch {}
-  if (!ok) document.getElementById("docmsg").textContent = "did not work, try again";
+  let r = null;
+  try { r = await post("/doc", body); } catch {}
+  docErr = r && r.ok ? "" : "not changed: " + (r ? await r.text() : "the Mac did not answer") + ", try again";
   ev.target.blur();
   refresh();
 };
