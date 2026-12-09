@@ -261,6 +261,11 @@ class Logic(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(e.clear_screen(), 1)                     # only the new card
         self.assertEqual(e.public()["say"], [])
+        # the AI names a cleared card in "replaces": a new card, the cleared one stays in the session
+        copilot.apply_say([{"text": "Ask the board for the date.", "replaces": "s2"}], 2.5)
+        self.assertEqual([d["text"] for d in e.public()["say"]], ["Ask the board for the date."])
+        self.assertEqual(len(e.public(full=True)["say"]), 3)
+        e.say[-1]["cleared"] = True
         # the meeting ends (the lines stay): the cleared ones stay off the page
         e.meeting = None
         self.assertEqual(e.public()["lines"], [])
@@ -6944,7 +6949,7 @@ class Live(unittest.TestCase):
         self.assertIn("for 2 rounds in a row (", self.log())
         pid = self.spawns()[-1]["pid"]
         self.assertEqual(self.post("/model", {"from": "haiku"}), 409)      # not the model now: nothing changes
-        self.assertEqual(self.post("/model", {"from": 3}), 409)
+        self.assertEqual(self.post("/model", {"from": 3}), 400)
         self.assertEqual(self.state()["ai_model"]["current"], "sonnet")
         self.assertEqual(self.post("/model", {"from": "sonnet"}), 200)
         m = self.state()["ai_model"]

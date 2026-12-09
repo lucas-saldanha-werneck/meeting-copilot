@@ -1775,9 +1775,11 @@ class State:
                     if not d.get("cleared"):
                         d["cleared"] = True
                         n += 1
+            k = len(self.lines_cleared)
             for f in self.lines:
                 self.lines_cleared[id(f)] = f
-        print(f"{clock(now())} page cleared ({n} items hidden; nothing deleted)", flush=True)
+            k = len(self.lines_cleared) - k
+        print(f"{clock(now())} page cleared ({n} cards and {k} transcript lines hidden; nothing deleted)", flush=True)
         return n
 
     def shown_lines(self, n: int) -> list[dict]:
@@ -2716,7 +2718,8 @@ def apply_say(items, ts: float) -> None:
             continue
         if any(similar(text, g) for g in E.say_gone[-30:]):
             continue
-        old = next((d for d in E.say if rid and d["id"] == rid and rid not in used), None)
+        # a card taken off the page by Clear is not replaced: the text is a new card (if not a repeat)
+        old = next((d for d in E.say if rid and d["id"] == rid and rid not in used and not d.get("cleared")), None)
         if old is not None:
             if similar(text, old["text"]) or any(similar(text, d["text"]) for d in E.say if d is not old):
                 continue
@@ -3092,6 +3095,9 @@ class AssistSession:
         if snap.get("say_cards"):   # ids for "replaces": the AI never saw them in its own earlier answers
             parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n"
                          + "\n".join(f"- {j}" for j in snap["say_cards"]) + lang_line())
+        elif snap.get("say_cleared"):   # the ids of its earlier answers are off the page: none to replace
+            parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n(none: the user cleared the "
+                         "screen)")
         new = recent([f for f in lines if f["id"] > self.sent_upto])
         parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
         return "\n\n".join(parts), upto
@@ -3297,6 +3303,7 @@ def assist_round(queued: float | None = None) -> None:
         ctx = meeting_context()
         goals_sent = [m["text"] for m in E.goals]   # the numbers in the answer refer to this list
         snap = {"lines": lines, "seen": seen, "shown": shown, "say_cards": say_cards, "ctx": ctx, "goals": goals_text(),
+                "say_cleared": any(d.get("cleared") for d in E.say[-15:]),
                 "gsig": (E.goal.strip(), goals_sent)}
         frames_seen = E.frames_seen
         sources = vision_sources()
@@ -8226,7 +8233,9 @@ class Page(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "not one of MEETING_COPILOT_MODELS", "model": S.model})
             if to is not None and to == seen == S.model:   # the model already: nothing to do
                 return self._json(200, {"ok": True, "model": S.model, "next": next_model()})
-            new = switch_model(seen, to) if isinstance(seen, str) else None
+            if not isinstance(seen, str):
+                return self._json(400, {"error": "\"from\" must be the model the page showed", "model": S.model})
+            new = switch_model(seen, to)
             if new is None:
                 return self._json(409, {"error": "the model changed meanwhile", "model": S.model})
             threading.Thread(target=SESSION.relanguage, args=(f"AI model switched on the page: {seen} -> {new}",),
