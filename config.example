@@ -40,7 +40,8 @@
 # first, under "Meeting doc, objective and goals"; the doc you pick goes into every
 # suggestions round (its first 12000 characters), its prepared answers come first in
 # "Say this", and the fact search looks in the whole doc first, on this machine. The
-# page's ⚙ changes the folder (kept until you change this line). Empty: off.
+# page's ⚙ changes the folder, only to one inside this folder or a search or priority
+# folder (kept until you change this line). Empty: off.
 #MEETING_COPILOT_PREP_DIR=
 # Optional automatic pick: a command that prints your calendar's events as JSON
 # (Google Calendar's events list, {"items": [...]}, or a list of events with summary,
@@ -49,7 +50,8 @@
 # picks the doc whose file name shares the most words with its title (the live meeting's
 # title too); a pick on the page wins for that meeting. Empty: the meeting title only.
 #MEETING_COPILOT_CALENDAR_CMD=gws calendar events list --params '{"calendarId":"primary","timeMin":"{time_min}","timeMax":"{time_max}","singleEvents":true,"orderBy":"startTime"}'
-# How often the calendar is read, in seconds (at least 60), and how early an event counts.
+# How often the calendar is read, in seconds (at least 60), and how early an event counts
+# (minutes; 0: only events under way).
 #MEETING_COPILOT_CALENDAR_S=300
 #MEETING_COPILOT_CALENDAR_SOON_MIN=15
 

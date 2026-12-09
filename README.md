@@ -539,7 +539,9 @@ needed. On by default when `MEETING_COPILOT_CAMERA=1` (`MEETING_COPILOT_LOOK=1` 
 
 Prepare a Markdown file for a meeting (an interview, a sales call): who you meet, the stories and numbers you
 want to tell, answers to the questions you expect. Put it in a folder of such files and name that folder in
-`MEETING_COPILOT_PREP_DIR` (or in the ⚙ on the page: **Prep folder**). Then, under **Meeting doc, objective
+`MEETING_COPILOT_PREP_DIR` (or in the ⚙ on the page: **Prep folder**, which takes only a folder inside
+`MEETING_COPILOT_PREP_DIR`, a search folder or a priority folder, so a logged-in phone cannot point it at any
+folder of the Mac). Then, under **Meeting doc, objective
 and goals**, the **Meeting doc** list shows the folder's `.md`, `.markdown` and `.txt` files (subfolders too,
 up to 4 levels; hidden files and `README.md` left out), newest first. Other files (`.html`, `.pdf`) are not
 listed: save the doc as Markdown.
@@ -562,12 +564,13 @@ listed: save the doc as Markdown.
   boost); any other is searched on this Mac, so keep those small.
 - **Picked by itself.** The list starts on **Automatic**: the live meeting's title, and with
   `MEETING_COPILOT_CALENDAR_CMD` the calendar event happening now (or starting within
-  `MEETING_COPILOT_CALENDAR_SOON_MIN` minutes), pick the doc whose file name shares the most words with the
+  `MEETING_COPILOT_CALENDAR_SOON_MIN` minutes; 0: only events under way), pick the doc whose file name shares the most words with the
   title (words every doc has, and "meeting", "interview", "call", count for nothing). Name the doc after the
   company or the person, e.g. `acme-interview.md` for "Ana and Lucas - ACME interview". Below the list the page
-  says which doc is in use and why. While a meeting is on, only the events happening now count, so the next
+  says which doc is in use and why. Once a meeting has been on for `CALENDAR_SOON_MIN` minutes, only the events happening now count, so the next
   meeting's doc does not take over in this one's last minutes. A pick by hand (a doc, or **None**) wins for that meeting; a new meeting
-  picks again, unless you picked the doc before it started.
+  picks again, unless you picked the doc before it started (with no meeting on, or in the last 15 minutes of the one
+  before).
 - **The calendar command** prints the events as JSON: Google Calendar's events list (`{"items": [...]}`) or a
   list of events with `summary`, `start.dateTime` and `end.dateTime`. With the
   [Google Workspace CLI](https://github.com/googleworkspace/cli) logged in:
@@ -905,7 +908,7 @@ With neither search folders nor MCP, the "Relevant facts" panel says fact search
 - The Muesli database is opened read-only and never written.
 - The transcript of the last 3 minutes, your goals and the items already shown are sent to Claude through `claude -p` (on the kept-open process: once, then only the new lines each round). With screen sharing or the phone camera turned on for a meeting, the newest frames go too (see "Screen and camera"). In Look mode, after you tap **Look**, the newest camera frames and the questions you type go to Claude (see "Look mode"). With a TypeSafe key set, the newest Look frame also goes to TypeSafe (Jev) for the gate, and in the fast fact search (`MEETING_COPILOT_FACT_MODE=fast`) the transcript of the last 3 minutes, the candidate search words and the lines found in your notes (with their file names) go to TypeSafe. Nothing else leaves the machine.
 - With own transcription set up, while it records (only when Muesli stops, by default) the Mac's microphone audio goes over ssh to the `MEETING_COPILOT_ASR` machine, or to Deepgram when that fails and a Deepgram key is set (see [Own transcription](#own-transcription-when-muesli-stops)).
-- The prep folder can be any folder on the Mac, also set from the page's ⚙ by any logged-in device; the `.md`, `.markdown` and `.txt` names in it are listed on the page, and the doc picked there goes to Claude. Point it only at a folder of meeting docs. In the fast fact search (`MEETING_COPILOT_FACT_MODE=fast`), lines found in the doc go to TypeSafe too, like the lines found in your notes.
+- The prep folder is set in your config; the page's ⚙ (any logged-in device) can move it only inside that folder, a search folder or a priority folder; the `.md`, `.markdown` and `.txt` names in it are listed on the page, and the doc picked there goes to Claude. Point it only at a folder of meeting docs. In the fast fact search (`MEETING_COPILOT_FACT_MODE=fast`), lines found in the doc go to TypeSafe too, like the lines found in your notes.
 - The meeting doc you pick (or that the calendar picks) goes to Claude with the transcript, every round on a one-shot call, once (and when it changes) on the kept-open process. With `MEETING_COPILOT_CALENDAR_CMD`, the copilot runs that command on this Mac; event titles stay on the Mac.
 - With `MEETING_COPILOT_REMOTE`, that same AI input goes over ssh to the machine you name, and the fact search reads that machine's copy of your search folders (see [Run the AI on a server](#run-the-ai-on-a-server)).
 - Sessions (full transcript plus suggestions) are saved as JSON files readable only by your user. A meeting saved again (the copilot restarted, or the meeting stopped and recorded again) gets a new file with `-2`, `-3`, and so on, so nothing earlier is overwritten.

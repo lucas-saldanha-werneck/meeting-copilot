@@ -8586,6 +8586,8 @@ class MeetingDoc(unittest.TestCase):
                          ("globex-interview.md", "Lucas and Ana - Globex Interview"))
         self.assertEqual(copilot.doc_match(["Dentist", "\U0001F441 ACME Corp call"], docs)[0], "acme-corp/acme-topics.md")
         self.assertIsNone(copilot.doc_match(["Swimming"], docs))
+        tie = [{"path": "acme.md"}, {"path": "globex.md"}]                 # newest first
+        self.assertEqual(copilot.doc_match(["Globex planning", "ACME call"], tie)[0], "acme.md")
         self.assertIsNone(copilot.doc_match(["Interview"], docs))   # a word every meeting has names none
         two = [{"path": "2026-acme.md"}, {"path": "2026-beta.md"}]
         self.assertIsNone(copilot.doc_match(["2026 budget review"], two))   # in every doc name: names none
@@ -8780,7 +8782,7 @@ class MeetingDoc(unittest.TestCase):
         other = os.path.join(self.prep, "acme-corp")
         self.assertEqual(copilot.prep_dir_value(other), other)
         self.assertEqual(copilot.prep_dir_value(""), "")
-        for bad in ("relative/path", os.path.join(self.t, "none"), None, 3, "x" * 1001):
+        for bad in ("relative/path", os.path.join(self.t, "none"), None, 3, "x" * 1001, self.t):   # self.t: outside
             self.assertIsNone(copilot.prep_dir_value(bad), bad)
         copilot.set_page_settings(prep_dir=other)
         self.assertEqual(copilot.S.prep_dir, other)

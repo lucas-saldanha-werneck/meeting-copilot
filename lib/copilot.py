@@ -94,6 +94,7 @@ DOC_MAX_BYTES = 2_000_000  # a bigger file is not read
 DOC_BOOST = 3.0            # a line of the meeting doc scores this many times more in the fact search
 PRIORITY_BOOST = 2.0       # ... and a line in MEETING_COPILOT_PRIORITY_DIRS (past meetings) this many
 DOC_CHECK_S = 5            # how often the chosen doc is checked for changes
+DOC_NEXT_S = 15 * 60       # a pick made this recently during the meeting before counts for the next one
 DOC_AUTO_S = 30            # how often the automatic pick looks again (and walks the prep folder)
 CALENDAR_TIMEOUT_S = 30    # one MEETING_COPILOT_CALENDAR_CMD call
 
@@ -910,7 +911,11 @@ class Settings:
                 self.calendar_cmd = []
                 self.notices.append(f"MEETING_COPILOT_CALENDAR_CMD could not be read ({ex}): no calendar")
         self.calendar_s = max(60.0, self._num(g, "CALENDAR_S", 300.0))
-        self.calendar_soon_s = 60 * max(0.0, self._num(g, "CALENDAR_SOON_MIN", 15.0))
+        try:
+            self.calendar_soon_s = 60 * max(0.0, float(g("CALENDAR_SOON_MIN", "15")))   # 0: events under way only
+        except ValueError:
+            self.notices.append(f"MEETING_COPILOT_CALENDAR_SOON_MIN must be a number, using 15: {g('CALENDAR_SOON_MIN')}")
+            self.calendar_soon_s = 900.0
 
         # Optional: an MCP config file plus an explicit allowlist of (read-only) tools from it.
         self.mcp_config: Path | None = None
@@ -1977,7 +1982,9 @@ def load_context() -> None:
             ok = doc["path"] == "" or bool(S.prep_dir and doc["path"].lower().endswith(DOC_EXTS)
                                            and _inside(doc["path"], S.prep_dir))
             dm = doc.get("meeting")
+            at = doc.get("at")
             doc = {"path": doc["path"], "auto": doc.get("auto") is True, "why": str(doc.get("why") or "")[:300],
+                   "at": float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0,
                    "meeting": dm if isinstance(dm, int) and not isinstance(dm, bool) else None} if ok else None
         else:
             doc = None
@@ -5866,14 +5873,21 @@ def load_page_settings() -> None:
 
 
 def prep_dir_value(value) -> str | None:
-    """A prep folder typed on the page's ⚙, as a full path ("" = no meeting doc); None when it is not a folder."""
+    """A prep folder typed on the page's ⚙, as a full path ("" = no meeting doc); None when it is not a folder,
+    or not inside MEETING_COPILOT_PREP_DIR, a search folder or a priority folder."""
     if not isinstance(value, str) or len(value) > 1000 or "\0" in value:
         return None
     value = value.strip()
     if not value:
         return ""
     p = Path(_expand(value))
-    return str(p.resolve()) if p.is_absolute() and p.is_dir() else None
+    if not (p.is_absolute() and p.is_dir()):
+        return None
+    full = str(p.resolve())
+    # only inside what the config already lets the AI read: the config's prep folder, the search and priority
+    # folders (a logged-in phone cannot point the copilot at any folder of the Mac)
+    roots = [r for r in [S.config_prep_dir] + [str(d) for d in S.search_dirs + S.priority_dirs] if r]
+    return full if any(_inside(full, r) for r in roots) else None
 
 
 def set_page_settings(own_mode: str | None = None, question_word: str | None = None,
@@ -5994,7 +6008,7 @@ class DocText:
             st = os.stat(path)
             sig = (st.st_mtime_ns, st.st_size)
             with self.lock:
-                if self.path == path and self.sig == sig:
+                if self.path == path and self.sig == sig and not self.err:
                     return False
             if st.st_size > DOC_MAX_BYTES:
                 err = f"too big (over {DOC_MAX_BYTES // 1_000_000} MB)"
@@ -6068,7 +6082,7 @@ def set_doc(path: str | None, auto: bool = False, why: str = "") -> None:
         if auto and E.doc and not E.doc.get("auto"):
             return   # picked by hand while the automatic pick was looking: the hand wins
         mid = (E.meeting or {}).get("id")
-        E.doc = None if path is None else {"path": path, "auto": auto, "meeting": mid, "why": why}
+        E.doc = None if path is None else {"path": path, "auto": auto, "meeting": mid, "why": why, "at": now()}
         save_context()
         chosen = path or ""
     what = "automatic" if path is None else doc_rel(chosen) if chosen else "none"
@@ -6115,9 +6129,9 @@ def doc_match(titles: list[str], docs: list[dict]) -> tuple[str, str] | None:
     # a word every doc name has tells no doc apart (with one doc, each shared word counts 1)
     weight = {w: (math.log(n / k) if n > 1 else 1.0) for w, k in df.items()}
     best, best_score = None, 0.0
-    for t in titles:
-        tw = name_words(t)
-        for d, ws in zip(docs, names):
+    tws = [name_words(t) for t in titles]
+    for d, ws in zip(docs, names):          # newest doc first, so a tie keeps the newer doc, then the earlier title
+        for t, tw in zip(titles, tws):
             score = sum(weight[w] for w in tw & ws)
             if score > best_score + 1e-9:
                 best, best_score = (d["path"], t), score
@@ -6218,11 +6232,14 @@ def auto_doc() -> None:
         return
     if meeting and d and d.get("path") and not d.get("recheck") and d.get("meeting") == meeting.get("id"):
         return   # picked for this meeting: kept to its end (it may run past its calendar time)
-    # a meeting that just started (recheck) may be early for its event: the events about to start count too
-    live = bool(meeting) and not (d and d.get("recheck"))
-    titles = calendar_titles(CAL.events, now(), S.calendar_soon_s, live=live) if S.calendar_cmd else []
-    if meeting and meeting.get("title"):
-        titles.append(str(meeting["title"]))
+    # a meeting that started less than CALENDAR_SOON_MIN ago may be early for its event: the events about to
+    # start count too; later only those under way (it may run over into the next one's time)
+    started = parse_iso((meeting or {}).get("start"))
+    young = bool(started and started.tzinfo and now() - started.timestamp() < S.calendar_soon_s)
+    live = bool(meeting) and not young and not (d and d.get("recheck"))
+    titles = [str(meeting["title"])] if meeting and meeting.get("title") else []   # the meeting itself first
+    if S.calendar_cmd:
+        titles += calendar_titles(CAL.events, now(), S.calendar_soon_s, live=live)
     got = doc_match(titles, list_docs(S.prep_dir)) if titles else None
     full = doc_path(S.prep_dir, got[0]) if got else None
     if full and (not d or d.get("path") != full):
@@ -7771,8 +7788,10 @@ def loop(db: Path) -> None:
                         if d and not same:
                             if d.get("auto"):
                                 d["recheck"] = True
-                            elif d.get("meeting") not in (None, live["id"]):
-                                E.doc, doc_reset = None, True   # a doc or "none" picked during another meeting
+                            elif d.get("meeting") not in (None, live["id"]) and \
+                                    now() - float(d.get("at") or 0) > max(S.calendar_soon_s, DOC_NEXT_S):
+                                # a doc or "none" picked during another meeting, not just before this one
+                                E.doc, doc_reset = None, True
                             else:
                                 d["meeting"] = live["id"]   # picked before it started: for this meeting only
                         if E.ai_for == "next":   # a click before the meeting counts for it, if recent
@@ -8847,7 +8866,8 @@ class Page(BaseHTTPRequestHandler):
             if "prep_dir" in body:
                 prep = prep_dir_value(body.get("prep_dir"))
                 if prep is None:
-                    return self._send(400, b"the prep folder: a full path to a folder on the Mac", "text/plain")
+                    return self._send(400, b"the prep folder: a full path to a folder inside the config's prep, search "
+                                      b"or priority folders", "text/plain")
             try:
                 set_page_settings(mode, word, prep)
             except OSError as ex:
