@@ -869,6 +869,8 @@ for (const id of ["models", "silentmodels"])
 let clearBusy = false;
 document.getElementById("clear").onclick = async () => {
   if (clearBusy) return;
+  // a stray tap mid-meeting would wipe the screen on every device: ask first
+  if (!confirm("Clear the cards and lines on every device? The saved session and the notes keep them.")) return;
   clearBusy = true;
   const b = document.getElementById("clear");
   b.disabled = true;
