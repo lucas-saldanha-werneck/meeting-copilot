@@ -133,6 +133,12 @@ class Logic(unittest.TestCase):
                     copilot.E.silent = 7
                 self.assertEqual(copilot.switch_model("sonnet"), "opus")
             self.assertEqual((copilot.S.model, copilot.E.silent), ("opus", 0))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(copilot.switch_model("opus", "sonnet"), "sonnet")   # straight to one model
+                self.assertIsNone(copilot.switch_model("opus", "haiku"))  # a second tap from the old page
+                self.assertIsNone(copilot.switch_model("sonnet", "sonnet"))   # the model already
+                self.assertIsNone(copilot.switch_model("sonnet", "gpt"))  # not in the list
+            self.assertEqual(copilot.S.model, "sonnet")
             copilot.S = copilot.Settings({"MEETING_COPILOT_MODELS": "sonnet"})   # nothing to switch to
             self.assertIsNone(copilot.switch_model("sonnet"))
         finally:
@@ -220,6 +226,43 @@ class Logic(unittest.TestCase):
         copilot.apply_say([{"text": "Name an owner for the budget!", "replaces": "s1"}], 5.0)
         copilot.apply_say([{"text": "Name an owner for the budget", "replaces": "s2"}], 5.0)
         self.assertEqual(e.say, before)
+
+    def test_clear_takes_the_cards_and_lines_off_the_page_only(self):
+        old_e, old_s = copilot.E, copilot.S
+        self.addCleanup(setattr, copilot, "E", old_e)
+        self.addCleanup(setattr, copilot, "S", old_s)
+        copilot.S = copilot.Settings({})
+        copilot.E = copilot.State()
+        e = copilot.E
+        e.reset({"id": 1, "title": "t", "start": 0})
+        copilot.apply_say(["Fix the launch date."], 1.0)
+        e.ask.append({"text": "Who owns the budget?", "ts": 1.0})
+        e.corrections.append({"quote": "q", "problem": "p", "suggestion": "s", "ts": 1.0})
+        e.data.append({"markdown": "a fact", "ts": 1.0})
+        e.look_items.append({"kind": "answer", "text": "a look answer", "ts": 1.0})
+        e.lines.extend([{"id": 1, "who": "Others", "text": "hello"}, {"id": 2, "who": "You", "text": "hi"}])
+        e.warnings.append({"kind": "k", "text": "a warning", "ts": 1.0})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(e.clear_screen(), 5)
+        st = e.public()
+        self.assertEqual((st["say"], st["ask"], st["corrections"], st["data"], st["look"]["items"], st["lines"]),
+                         ([], [], [], [], [], []))
+        self.assertEqual(len(st["warnings"]), 1)                      # warnings stay
+        full = e.public(full=True)                                   # the saved session keeps everything
+        self.assertEqual([d["text"] for d in full["say"]], ["Fix the launch date."])
+        self.assertEqual((len(full["ask"]), len(full["data"]), len(full["lines"])), (1, 1, 2))
+        # what comes after the clear shows as usual
+        copilot.apply_say(["Name an owner for the budget."], 2.0)
+        e.lines.append({"id": 3, "who": "Others", "text": "next"})
+        st = e.public()
+        self.assertEqual([d["text"] for d in st["say"]], ["Name an owner for the budget."])
+        self.assertEqual([f["text"] for f in st["lines"]], ["next"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(e.clear_screen(), 1)                     # only the new card
+        self.assertEqual(e.public()["say"], [])
+        e.reset({"id": 2, "title": "t2", "start": 0})                 # a new meeting: its lines show
+        e.lines.append({"id": 1, "who": "Others", "text": "new meeting"})
+        self.assertEqual([f["text"] for f in e.public()["lines"]], ["new meeting"])
 
     def test_shown_say_items_carry_ids_even_from_a_saved_session(self):
         old_e = copilot.E
@@ -6018,6 +6061,16 @@ class RemoteAI(unittest.TestCase):
         self.assertIn('localStorage.setItem("sayWide"', page)
         self.assertIn('getElementById("wide").onclick', page)
 
+    def test_page_has_the_model_buttons_and_clear(self):
+        with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn('<span id="models"', page)
+        self.assertIn('<span id="silentmodels"', page)
+        self.assertIn('post("/model", { from: m.current, to })', page)
+        self.assertIn("if (modelBusy || !m.current || to === m.current) return", page)   # no double switch
+        self.assertIn('<button id="clear"', page)
+        self.assertIn('post("/clear", {})', page)
+
 
 class Seed(unittest.TestCase):
     def setUp(self):
@@ -6863,6 +6916,7 @@ class Live(unittest.TestCase):
                    MEETING_COPILOT_MODELS="sonnet, opus,haiku", FAKE_CLAUDE_SILENT_MODEL="sonnet")
         m = self.state()["ai_model"]
         self.assertEqual((m["current"], m["next"], m["silent_min"], m["show"]), ("sonnet", "opus", 2, False))
+        self.assertEqual(m["models"], ["sonnet", "opus", "haiku"])
         self.speak()
         self.assertTrue(wait_for(lambda: len(self.turns()) >= 1), self.log())
         self.add_line("Please avoid using AI tools during this interview.")
@@ -6888,6 +6942,18 @@ class Live(unittest.TestCase):
         self.assertEqual(self.turns()[-1]["pid"], self.spawns()[-1]["pid"])
         self.assertIn("## ALREADY SHOWN", self.turns()[-1]["stdin"])          # a fresh one: seeded, no old turns
         self.assertFalse(self.state()["ai_model"]["show"])
+        # a model button: straight to that model ("to"), not only the next one
+        self.assertEqual(self.post("/model", {"from": "opus", "to": "gpt"}), 400)
+        self.assertEqual(self.post("/model", {"from": "opus", "to": "sonnet"}), 200)
+        self.assertEqual(self.state()["ai_model"]["current"], "sonnet")
+        self.assertEqual(self.post("/model", {"from": "opus", "to": "haiku"}), 409)   # a double tap
+        self.assertIn("suggestions model switched on the page: opus -> sonnet", self.log())
+        # Clear: the cards leave the page (every device: it is kept on the Mac), nothing is deleted
+        self.assertTrue(self.state()["say"])
+        self.assertEqual(self.post("/clear", {}), 200)
+        st = self.state()
+        self.assertEqual((st["say"], st["lines"]), ([], []))
+        self.assertIn("page cleared (", self.log())
 
     def test_language_endpoint_auth_allow_list_state_and_restart(self):
         self.start(MEETING_COPILOT_LANGUAGE="Japanese")
