@@ -8739,6 +8739,14 @@ class MeetingDoc(unittest.TestCase):
                 copilot.prep_loop()
         self.assertIn("42%", copilot.DOC.get()[1])
 
+    def test_periodic_read_never_undoes_a_pick(self):
+        d = copilot.DocText()
+        d.load(os.path.join(self.prep, "globex-interview.md"))
+        self.assertFalse(d.load("", pick=False))                       # the 5 s check saw no doc yet
+        self.assertIn("42%", d.get()[1])
+        self.assertFalse(d.load(os.path.join(self.prep, "notes.txt"), pick=False))
+        self.assertIn("42%", d.get()[1])
+
     def test_rank_boost(self):
         f = copilot.factrank
         self.assertTrue(f.under("/a/b/c.md", "/a/b") and f.under("/a/b", "/a/b/") and not f.under("/a/bc", "/a/b"))

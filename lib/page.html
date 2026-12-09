@@ -781,9 +781,10 @@ function ownUI(e) {
 }
 // ---- meeting doc: the list comes from /docs (read when the list is opened or the folder changes); /state says
 // which doc is in use and why
-let docList = null, docDir = null, docBusy = false, prepBusy = false, docErr = "";
+let docList = null, docDir = null, docBusy = false, prepBusy = false, docErr = "", docTry = 0;
 async function docLoad() {
   try { const r = await fetch("/docs"); if (r.ok) { const d = await r.json(); docList = d.docs || []; docDir = d.prep_dir; } } catch {}
+  docTry = Date.now();
   docUI(last);
 }
 function docUI(e) {
@@ -798,7 +799,9 @@ function docUI(e) {
   const d = e.doc;
   name.textContent = d ? "· " + d.path.split("/").pop() : "";
   if (!on) return;
-  if (docDir !== e.prep_dir && !docBusy) { docBusy = true; docDir = e.prep_dir; docLoad().finally(() => docBusy = false); }
+  // another folder: its list (the old one is dropped at once); a failed read is tried again after 5 s
+  if (docDir !== e.prep_dir && docList && docDir !== null) docList = null;
+  if (docDir !== e.prep_dir && !docBusy && Date.now() - docTry > 5000) { docBusy = true; docLoad().finally(() => docBusy = false); }
   const cur = d && !d.auto ? "f:" + d.path : e.doc_manual_none ? "none" : "auto";
   const list = (docList || []).slice();
   if (d && !list.some(x => x.path === d.path)) list.unshift({ path: d.path });
@@ -844,7 +847,7 @@ document.getElementById("prepform").onsubmit = async ev => {
   m.textContent = r && r.ok ? "saved" : r ? await r.text() : "did not work, try again";
   setTimeout(() => m.textContent = "", 4000);
   p.blur();
-  docDir = null;
+  docDir = docList = null; docTry = 0;
   refresh();
 };
 document.getElementById("gearbtn").onclick = () => {

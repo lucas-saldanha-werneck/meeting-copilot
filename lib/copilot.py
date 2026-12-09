@@ -899,7 +899,13 @@ class Settings:
         if cal and cal.lower() not in ("0", "no", "false", "off"):
             try:
                 self.calendar_cmd = shlex.split(cal)
-                self.calendar_cmd[0] = os.path.expanduser(self.calendar_cmd[0])
+                exe = os.path.expanduser(self.calendar_cmd[0])
+                if not _is_path(exe):   # a copilot started at login has a short PATH
+                    exe = shutil.which(exe) or next(
+                        (c for c in (os.path.join(os.path.expanduser("~"), ".local", "bin", exe),
+                                     "/opt/homebrew/bin/" + exe, "/usr/local/bin/" + exe)
+                         if os.access(c, os.X_OK)), exe)
+                self.calendar_cmd[0] = exe
             except (ValueError, IndexError) as ex:
                 self.calendar_cmd = []
                 self.notices.append(f"MEETING_COPILOT_CALENDAR_CMD could not be read ({ex}): no calendar")
@@ -3910,9 +3916,17 @@ def _search_hits(terms: list[str], dirs: list[Path], skip: list[str], rg: str | 
             th = threading.Thread(target=search_recent, daemon=True) if files else None
             if th:
                 th.start()
+            # the doc (searched here) left out of the server's older copy of a search folder that holds it
+            mine_here = [str(d) for d in local if os.path.isfile(d) and any(_inside(str(d), str(t)) for t in there)]
             try:
-                ranked = _remote_ranked(terms, weights, n, there, skip, exclude=files, semantic=semantic,
-                                        boosts=boosts)
+                ranked = _remote_ranked(terms, weights, n, there, skip, exclude=files + mine_here,
+                                        semantic=semantic, boosts=boosts)
+                if local:   # lines of what this machine searches itself: only this machine's
+                    gone = [str(d) for d in local]
+                    ranked["hits"] = [h for h in ranked["hits"] if not any(_inside(h["path"], g) for g in gone)]
+                    if ranked.get("fused") is not None:
+                        ranked["fused"] = [it for it in ranked["fused"]
+                                           if not any(_inside(it["path"], g) for g in gone)]
                 here, where = [d for d in dirs if d not in there], "remote"
             except (OSError, RuntimeError, subprocess.SubprocessError) as ex:
                 why = (f"no answer in {S.fact_search_remote_s:g} s" if isinstance(ex, subprocess.TimeoutExpired)
@@ -5968,6 +5982,8 @@ class DocText:
                 self.want = path
         if not path:
             with self.lock:
+                if path != self.want:
+                    return False   # a doc was picked meanwhile
                 changed = bool(self.path or self.text or self.err)
                 self.path, self.sig, self.text, self.err = "", None, "", ""
             return changed
@@ -6032,7 +6048,8 @@ def doc_public() -> dict:
            "calendar": bool(S.calendar_cmd), "calendar_msg": CAL.msg}
     if d.get("path"):
         out["doc"] = {"path": doc_rel(d["path"]), "auto": bool(d.get("auto")), "why": d.get("why", ""),
-                      "chars": len(text) if path == d["path"] else 0, "long": len(text) > DOC_INLINE_CHARS,
+                      "chars": len(text) if path == d["path"] else 0,
+                      "long": path == d["path"] and len(text) > DOC_INLINE_CHARS,
                       "error": err if path == d["path"] else ""}
     else:
         out["doc"] = None
@@ -6135,7 +6152,7 @@ def parse_calendar(out: bytes | str) -> list[dict]:
         en = en.get("dateTime") if isinstance(en, dict) else en
         a, b = parse_iso(st) if isinstance(st, str) and "T" in st else None, \
             parse_iso(en) if isinstance(en, str) and "T" in en else None
-        if title and a and b and a.tzinfo:
+        if title and a and b and a.tzinfo and b.tzinfo:
             events.append({"title": title, "start": a.timestamp(), "end": b.timestamp()})
     return events
 
@@ -6210,6 +6227,7 @@ def auto_doc() -> None:
                 if E.doc is d:
                     d.pop("recheck", None)
                     d["meeting"] = (meeting or {}).get("id")
+                    save_context()
         else:
             with E.lock:
                 drop = E.doc is d
@@ -7744,8 +7762,8 @@ def loop(db: Path) -> None:
                         if d and not same:
                             if d.get("auto"):
                                 d["recheck"] = True
-                            elif not d.get("path") or d.get("meeting") not in (None, live["id"]):
-                                E.doc, doc_reset = None, True
+                            elif d.get("meeting") not in (None, live["id"]):
+                                E.doc, doc_reset = None, True   # a doc or "none" picked during another meeting
                             else:
                                 d["meeting"] = live["id"]   # picked before it started: for this meeting only
                         if E.ai_for == "next":   # a click before the meeting counts for it, if recent
