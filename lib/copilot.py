@@ -1689,10 +1689,11 @@ class State:
         self.look_items: list[dict] = []     # {kind, text, ts, q?}
         self.look_used: list[dict] = []      # {id, ts} of the frames in the last answer
         self.look_msg = ""
-        # CLEAR on the page: the last transcript line shown when it was tapped (the lines up to it stay off the
-        # page); the cleared cards carry "cleared": True. Kept on the Mac so a reload or another device does
-        # not bring them back; the saved session and the notes still have everything.
-        self.lines_cleared: dict | None = None
+        # CLEAR on the page: (meeting id, id of the last transcript line) when it was tapped: the lines up to
+        # it stay off the page, also when the same meeting is read again (a pause; line ids only grow); the
+        # cleared cards carry "cleared": True. Kept on the Mac so a reload or another device does not bring
+        # them back; the saved session and the notes still have everything.
+        self.lines_cleared: tuple | None = None
         self.reset(None)
 
     def reset(self, meeting: dict | None) -> None:
@@ -1772,20 +1773,18 @@ class State:
                     if not d.get("cleared"):
                         d["cleared"] = True
                         n += 1
-            self.lines_cleared = self.lines[-1] if self.lines else self.lines_cleared
+            if self.lines and self.meeting is not None:
+                self.lines_cleared = (self.meeting["id"], self.lines[-1]["id"])
         print(f"{clock(now())} page cleared ({n} cards off the page; nothing deleted)", flush=True)
         return n
 
     def shown_lines(self) -> list[dict]:
-        """The transcript lines after the last "Clear" (all of them when the marked line is gone: a new
-        meeting). Call with the lock held."""
+        """The transcript lines after the last "Clear" (all of them in another meeting). Call with the lock
+        held."""
         mark = self.lines_cleared
-        if mark is None:
+        if mark is None or self.meeting is None or mark[0] != self.meeting["id"]:
             return self.lines
-        for i in range(len(self.lines) - 1, -1, -1):
-            if self.lines[i] is mark:
-                return self.lines[i + 1:]
-        return self.lines
+        return [f for f in self.lines if f["id"] > mark[1]]
 
     def public(self, full: bool = False) -> dict:
         """The page state. full=True: every item (for the saved session), not only the latest, cleared ones
@@ -4894,6 +4893,7 @@ def check_apply(item: dict, verdict: str, answer: str = "") -> None:
         item["check"] = "ok"
     elif verdict in ("corrected", "disagree") and answer:
         item["check"], item["opus"] = "corrected", answer[:600]
+        item.pop("cleared", None)   # a correction that comes after a Clear shows, as any later answer
     else:
         item["check"] = ""
 
@@ -8215,6 +8215,8 @@ class Page(BaseHTTPRequestHandler):
             seen, to = body.get("from"), body.get("to")
             if to is not None and (not isinstance(to, str) or to not in (S.models or [S.model])):
                 return self._json(400, {"error": "not one of MEETING_COPILOT_MODELS", "model": S.model})
+            if to is not None and to == seen == S.model:   # the model already: nothing to do
+                return self._json(200, {"ok": True, "model": S.model, "next": next_model()})
             new = switch_model(seen, to) if isinstance(seen, str) else None
             if new is None:
                 return self._json(409, {"error": "the model changed meanwhile", "model": S.model})

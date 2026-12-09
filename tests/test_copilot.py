@@ -260,9 +260,22 @@ class Logic(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(e.clear_screen(), 1)                     # only the new card
         self.assertEqual(e.public()["say"], [])
+        # the same meeting read again (a pause): the lines up to the Clear stay off the page
+        e.reset({"id": 1, "title": "t", "start": 0})
+        e.lines.extend([{"id": 3, "who": "Others", "text": "next"}, {"id": 4, "who": "You", "text": "after"}])
+        self.assertEqual([f["text"] for f in e.public()["lines"]], ["after"])
         e.reset({"id": 2, "title": "t2", "start": 0})                 # a new meeting: its lines show
         e.lines.append({"id": 1, "who": "Others", "text": "new meeting"})
         self.assertEqual([f["text"] for f in e.public()["lines"]], ["new meeting"])
+        # a check model's correction that comes after the Clear shows; a plain "agree" does not bring it back
+        a = {"kind": "answer", "text": "fast answer", "ts": 3.0, "check": "pending"}
+        b = {"kind": "answer", "text": "other answer", "ts": 3.0, "check": "pending"}
+        e.look_items.extend([a, b])
+        with contextlib.redirect_stdout(io.StringIO()):
+            e.clear_screen()
+        copilot.check_apply(a, "corrected", "the right answer")
+        copilot.check_apply(b, "agree")
+        self.assertEqual([d["text"] for d in e.public()["look"]["items"]], ["fast answer"])
 
     def test_shown_say_items_carry_ids_even_from_a_saved_session(self):
         old_e = copilot.E
@@ -6947,6 +6960,8 @@ class Live(unittest.TestCase):
         self.assertEqual(self.post("/model", {"from": "opus", "to": "sonnet"}), 200)
         self.assertEqual(self.state()["ai_model"]["current"], "sonnet")
         self.assertEqual(self.post("/model", {"from": "opus", "to": "haiku"}), 409)   # a double tap
+        self.assertEqual(self.post("/model", {"from": "sonnet", "to": "sonnet"}), 200)   # the model already: no-op
+        self.assertEqual(self.state()["ai_model"]["current"], "sonnet")
         self.assertIn("suggestions model switched on the page: opus -> sonnet", self.log())
         # Clear: the cards leave the page (every device: it is kept on the Mac), nothing is deleted
         self.assertTrue(self.state()["say"])

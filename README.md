@@ -13,7 +13,8 @@ A live meeting copilot for macOS. While a meeting is recording in the [Muesli](h
   (Sonnet · Opus · Haiku by default), the one the suggestions come from now pressed; a tap starts a fresh AI
   on that model straight away (see `MEETING_COPILOT_MODELS`). **Clear** takes the cards (Say this, Ask this,
   Corrections, Relevant facts, Look answers) and the transcript lines off the page, on every device, also
-  after a reload; what comes later shows as usual. Nothing is deleted: the saved session, the log and the
+  after a reload; what comes later shows as usual (a card the AI already made is not made again after a
+  Clear, as before it). Nothing is deleted: the saved session, the log and the
   meeting notes keep every item. It only clears when you tap it.
 
 The AI runs through `claude -p` (Claude Code), so it uses your Claude Code login. Suggestions about every 25 s, fact search about every 45 s (with a TypeSafe key an answer takes about 1-5 s instead of 10-19 s: see [Fast fact search](#fast-fact-search)).
