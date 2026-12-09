@@ -56,7 +56,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.35.0"
+__version__ = "0.36.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -788,8 +788,8 @@ class Settings:
         self.first_byte_s = self._num(g, "AI_FIRST_BYTE_S", 6.0)
         self.round_s = self._num(g, "AI_ROUND_S", 10.0)
         # SILENT_ROUNDS: after this many suggestions rounds in a row with new speech and an empty answer, the
-        # page says the AI is silent and offers "Switch AI model" (0 = never). MODELS: the models that button
-        # goes through, in order, back to the first after the last; MODEL is where it starts.
+        # page says the AI is silent and offers the other models (0 = never). MODELS: the page's model buttons,
+        # in order; MODEL is where it starts.
         try:
             self.silent_rounds = max(0, int(g("SILENT_ROUNDS", "5")))
         except ValueError:
@@ -1540,15 +1540,16 @@ def next_model(current: str | None = None) -> str:
     return models[(models.index(current) + 1) % len(models)] if current in models else models[0]
 
 
-def switch_model(seen: str) -> str | None:
-    """The page's "Switch AI model": the suggestions model goes from `seen` (the model the page showed) to the
-    next one in MEETING_COPILOT_MODELS, and the silent count starts again. None, with nothing changed, when
-    the model is no longer `seen` (another page switched first) or there is no other model. The kept-open
-    process is replaced by the caller (AssistSession.relanguage): a fresh one, without the old conversation.
+def switch_model(seen: str, to: str | None = None) -> str | None:
+    """The page's model buttons: the suggestions model goes from `seen` (the model the page showed) to `to`
+    (one of MEETING_COPILOT_MODELS; None = the next one after `seen`), and the silent count starts again.
+    None, with nothing changed, when the model is no longer `seen` (another page, or a second tap, switched
+    first), `to` is not in the list, or it is the model already. The kept-open process is replaced by the
+    caller (AssistSession.relanguage): a fresh one, without the old conversation.
     Until a restart; MEETING_COPILOT_DATA_MODEL and the Look models stay as they are."""
     with MODEL_LOCK:
-        new = next_model(seen)
-        if S.model != seen or new == seen:
+        new = next_model(seen) if to is None else to
+        if S.model != seen or new == seen or new not in (S.models or [S.model]):
             return None
         S.model = new
     with E.lock:
@@ -1688,10 +1689,18 @@ class State:
         self.look_items: list[dict] = []     # {kind, text, ts, q?}
         self.look_used: list[dict] = []      # {id, ts} of the frames in the last answer
         self.look_msg = ""
+        # CLEAR on the page: the cleared cards carry "cleared": True, the cleared transcript lines are in
+        # lines_cleared (see reset). Kept on the Mac so a reload or another device does not bring them back,
+        # until a restart; the saved session and the notes still have everything. clears: how many so far.
+        self.clears = 0
         self.reset(None)
 
     def reset(self, meeting: dict | None) -> None:
         self.meeting = meeting            # {id, title, start}
+        # id(line) -> line, for the lines on the page when "Clear" was tapped (the dict keeps each one alive, so
+        # its id is never reused). By object, not by id or time: the two transcripts' ids and clocks differ.
+        # The same meeting read again (a pause) brings new line objects, so its old lines show again.
+        self.lines_cleared: dict[int, dict] = {}
         self.lines: list[dict] = []       # {id, who, start, end, text}, src "own" for the own transcription's
         self.last_id = 0
         self.muesli_last = 0              # the last Muesli line read (its id in Muesli's database)
@@ -1756,10 +1765,44 @@ class State:
         return {"enabled": S.mic, "show": S.mic and self.meeting is not None and not self.mic_app,
                 "on": on, "state": state, "app": self.mic_app}
 
+    def clear_screen(self) -> int:
+        """The page's "Clear": the cards shown now (Say this, Ask this, Corrections, Facts, Look answers) and
+        the transcript lines leave the page, on every device; what comes later shows as usual. Nothing is
+        deleted: the saved session, the log and the notes keep every item. Returns how many cards left."""
+        n = 0
+        with self.lock:
+            self.clears += 1
+            for items in (self.say, self.ask, self.corrections, self.data, self.look_items):
+                for d in items:
+                    if not d.get("cleared"):
+                        d["cleared"] = True
+                        n += 1
+            k = len(self.lines_cleared)
+            for f in self.lines:
+                self.lines_cleared[id(f)] = f
+            k = len(self.lines_cleared) - k
+        print(f"{clock(now())} page cleared ({n} cards and {k} transcript lines hidden; nothing deleted)", flush=True)
+        return n
+
+    def shown_lines(self, n: int) -> list[dict]:
+        """The latest `n` transcript lines that came after the last "Clear". Call with the lock held."""
+        cleared = self.lines_cleared
+        if not cleared:
+            return self.lines[-n:]
+        out: list[dict] = []
+        for f in reversed(self.lines):
+            if id(f) in cleared:
+                break   # every line before a cleared one was on the page at the Clear too
+            out.append(f)
+            if len(out) >= n:
+                break
+        return out[::-1]
+
     def public(self, full: bool = False) -> dict:
-        """The page state. full=True: every item (for the saved session), not only the latest."""
+        """The page state. full=True: every item (for the saved session), not only the latest, cleared ones
+        too."""
         def last(items, n):
-            return list(items) if full else items[-n:]
+            return list(items) if full else [d for d in items if not (isinstance(d, dict) and d.get("cleared"))][-n:]
         with self.lock:
             return {
                 "version": __version__,
@@ -1801,11 +1844,12 @@ class State:
                     "check_model": (S.ask_check_model or "check model").capitalize(),
                 },
                 "latency": latency_summary(self.rounds),
-                "lines": last(self.lines, 8),
+                "lines": list(self.lines) if full else self.shown_lines(8),
                 "errors": STARTUP_ERRORS + last(self.errors, 3),
                 "ai_rounds": self.rounds[-5:],
                 "remote": REMOTE.public(),
-                "ai_model": {"current": S.model, "next": next_model(), "silent": self.silent,
+                "ai_model": {"current": S.model, "next": next_model(), "models": list(S.models or [S.model]),
+                             "silent": self.silent,
                              "silent_min": S.silent_rounds,
                              "show": silent_shown(self, now()) and self.meeting is not None and self.ai_allowed()},
                 "now": clock(now()),
@@ -2676,7 +2720,8 @@ def apply_say(items, ts: float) -> None:
             continue
         if any(similar(text, g) for g in E.say_gone[-30:]):
             continue
-        old = next((d for d in E.say if rid and d["id"] == rid and rid not in used), None)
+        # a card taken off the page by Clear is not replaced: the text is a new card (if not a repeat)
+        old = next((d for d in E.say if rid and d["id"] == rid and rid not in used and not d.get("cleared")), None)
         if old is not None:
             if similar(text, old["text"]) or any(similar(text, d["text"]) for d in E.say if d is not old):
                 continue
@@ -2876,6 +2921,7 @@ class AssistSession:
         self.seeded = False                  # has had its first message (goals + recent transcript)
         self.sent_upto = 0                   # last transcript line id it has seen
         self.goals_sent = None               # (objective, goal texts) as it last saw them
+        self.clears_sent = 0                 # E.clears as it last saw it (the "screen cleared" note goes once)
         self.turns = 0
         self.tokens = 0                      # context size at its last answer
         self.cost_total = 0.0                # US$ claude reported for this process so far (it is cumulative)
@@ -2927,6 +2973,7 @@ class AssistSession:
         self.proc, self.events, self.stderr, self.owner, self.started = p, q, err, owner, _mono()
         self.prompt, self.model = prompt, model
         self.seeded, self.sent_upto, self.goals_sent, self.turns, self.tokens = False, 0, None, 0, 0
+        self.clears_sent = 0
         self.cost_total = 0.0
         self.spawns += 1
 
@@ -3052,6 +3099,9 @@ class AssistSession:
         if snap.get("say_cards"):   # ids for "replaces": the AI never saw them in its own earlier answers
             parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n"
                          + "\n".join(f"- {j}" for j in snap["say_cards"]) + lang_line())
+        elif snap.get("clears", 0) != self.clears_sent:   # a Clear since its last turn: no id left to replace
+            parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n(none: the user cleared the "
+                         "screen)")
         new = recent([f for f in lines if f["id"] > self.sent_upto])
         parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
         return "\n\n".join(parts), upto
@@ -3124,6 +3174,7 @@ class AssistSession:
                     send = [fr for fr in (frames or []) if seed or fr["id"] > frames_seen]
                     content = image_content(msg, send) if send else msg
                     gsig, turn = snap["gsig"], self.turns + 1
+                    clears = snap.get("clears", 0)
                     # a process that has not answered yet may still be starting up: a little more time
                     extra = 4.0 if not self.seeded and _mono() - self.started < 15 else 0.0
                     extra += 3.0 if send else 0.0   # the pictures take longer to upload
@@ -3186,6 +3237,7 @@ class AssistSession:
                     if self.proc is not p:
                         return None
                     self.seeded, self.sent_upto, self.goals_sent = True, max(upto, self.sent_upto), gsig
+                    self.clears_sent = clears
                     self.turns = turn
                     u = res.get("usage") or {}
                     self.tokens = sum(int(u.get(k) or 0) for k in (
@@ -3251,11 +3303,13 @@ def assist_round(queued: float | None = None) -> None:
         lines = list(E.lines)
         seen = E.assist_seen
         say_ids()
-        say_cards = [f"[{d['id']}] {d['text']}" for d in E.say[-15:]]
-        shown = say_cards + [d["text"] for d in E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
+        # a card taken off the page by Clear is not offered for "replaces", but it still keeps a repeat out
+        say_cards = [f"[{d['id']}] {d['text']}" for d in [d for d in E.say if not d.get("cleared")][-15:]]
+        shown = say_cards + [d["text"] for d in E.say[-15:] if d.get("cleared")] + [d["text"] for d in E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
         ctx = meeting_context()
         goals_sent = [m["text"] for m in E.goals]   # the numbers in the answer refer to this list
         snap = {"lines": lines, "seen": seen, "shown": shown, "say_cards": say_cards, "ctx": ctx, "goals": goals_text(),
+                "clears": E.clears,
                 "gsig": (E.goal.strip(), goals_sent)}
         frames_seen = E.frames_seen
         sources = vision_sources()
@@ -3368,7 +3422,7 @@ def count_silent(lines: list[dict], seen: int, reply: dict | None, model: str, t
         E.silent_since = ts
     if not was and silent_shown(E, ts):
         print(f"{clock(ts)} no suggestions from the AI ({model}) for {E.silent} rounds in a row "
-              f"({ts - E.silent_since:.0f} s) while people spoke: the page offers to switch to {next_model()}",
+              f"({ts - E.silent_since:.0f} s) while people spoke: the page offers the other models",
               flush=True)
 
 
@@ -4861,6 +4915,7 @@ def check_apply(item: dict, verdict: str, answer: str = "") -> None:
         item["check"] = "ok"
     elif verdict in ("corrected", "disagree") and answer:
         item["check"], item["opus"] = "corrected", answer[:600]
+        item.pop("cleared", None)   # a correction that comes after a Clear shows, as any later answer
     else:
         item["check"] = ""
 
@@ -8175,16 +8230,30 @@ class Page(BaseHTTPRequestHandler):
                 threading.Thread(target=SESSION.relanguage, daemon=True).start()
             return self._json(200, {"ok": True, "language": value})
         if path == "/model":
-            # {"from": the model /state showed}: "Switch AI model", to the next one in MEETING_COPILOT_MODELS;
-            # a fresh AI process, without the old conversation, takes the next round. 409 when the model is no
-            # longer "from" (another page switched first): the page shows the model now.
-            seen = body.get("from")
-            new = switch_model(seen) if isinstance(seen, str) else None
+            # {"from": the model /state showed, "to": one of ai_model.models}: a model button; without "to",
+            # the next one in MEETING_COPILOT_MODELS. A fresh AI process, without the old conversation, takes
+            # the next round. 400 for a "to" not in the list; 409 when the model is no longer "from" (another
+            # page, or a double tap, switched first): the page shows the model now.
+            seen, to = body.get("from"), body.get("to")
+            if to is not None and (not isinstance(to, str) or to not in (S.models or [S.model])):
+                return self._json(400, {"error": "not one of MEETING_COPILOT_MODELS", "model": S.model})
+            if to is not None and to == seen == S.model:   # the model already: nothing to do
+                return self._json(200, {"ok": True, "model": S.model, "next": next_model()})
+            if not isinstance(seen, str):
+                return self._json(400, {"error": "\"from\" must be the model the page showed", "model": S.model})
+            new = switch_model(seen, to)
             if new is None:
                 return self._json(409, {"error": "the model changed meanwhile", "model": S.model})
             threading.Thread(target=SESSION.relanguage, args=(f"AI model switched on the page: {seen} -> {new}",),
                              daemon=True).start()
+            CHANGES.bump()   # the other open pages show the new model at once
             return self._json(200, {"ok": True, "model": new, "next": next_model()})
+        if path == "/clear":
+            # {}: "Clear" on the page: the cards and lines shown now leave the page on every device (nothing
+            # is deleted: the saved session, the log and the notes keep them)
+            n = E.clear_screen()
+            CHANGES.bump()
+            return self._json(200, {"ok": True, "cleared": n})
         if path == "/own":
             # {"device": true, "page": <id>, "name": "iPad", "meeting": <id shown>}: this page (on any device)
             # records its own microphone for the live meeting, and its lines go first; {"device": false}: off.

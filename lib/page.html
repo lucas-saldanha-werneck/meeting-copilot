@@ -76,7 +76,17 @@
   #aihost.out { color: var(--corr); }
   @media (pointer: coarse) { #lang { font-size: 16px; } }   /* iOS zooms into a smaller select */
   #silent { display: none; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; }
-  #silent span { flex: 1 1 20ch; }
+  #silent > span:first-child { flex: 1 1 20ch; }
+  #silentmodels { display: flex; gap: 8px; flex-wrap: wrap; }
+  /* the model buttons and Clear, always under the header */
+  #bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 16px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  #bar .lbl { color: var(--dim); font-size: 12px; }
+  #models { display: flex; gap: 4px; flex-wrap: wrap; }
+  #models button, #silentmodels button, #clear { min-height: 36px; }
+  #models button[aria-pressed="true"] { background: var(--say); color: var(--bg); font-weight: 600; }
+  #clear { margin-left: auto; }
+  #barmsg { display: none; flex-basis: 100%; color: var(--dim); font-size: 12px; }
+  #barmsg.warn { color: var(--corr); }
   #vision { display: none; gap: 12px; align-items: flex-start; flex-wrap: wrap; padding: 0 16px 8px; color: var(--dim); font-size: 12px; }
   #vision figure { margin: 0; }
   #vision img { display: block; max-width: 220px; max-height: 140px; border: 1px solid var(--line); border-radius: 6px; }
@@ -111,9 +121,16 @@
   <select id="lang" aria-label="Language" title="Language of the suggestions, facts and Look answers (from the next round)"></select>
 </header>
 
+<div id="bar">
+  <span class="lbl" id="modelslbl">Model</span>
+  <span id="models" role="group" aria-labelledby="modelslbl"></span>
+  <button id="clear" title="Clear the cards and lines on this page, on every device (the saved session and the notes keep them)">Clear</button>
+  <span id="barmsg" role="status"></span>
+</div>
+
 <div id="silent" role="status">
   <span id="silentmsg"></span>
-  <button id="model" title="Start a new AI with the next model in MEETING_COPILOT_MODELS, without the earlier conversation"></button>
+  <span id="silentmodels"></span>
 </div>
 
 <div id="micmsg" role="status"></div>
@@ -785,34 +802,86 @@ document.getElementById("lang").onchange = async ev => {
   refresh();
 };
 
-// ---- the AI answered nothing for ai_model.silent_min rounds in a row while people spoke (not "slow": it
-// answers, with empty lists): offer the next model in MEETING_COPILOT_MODELS, as a fresh AI
-let modelBusy = false, modelMsg = "", modelOk = false, modelTimer = null;
+// ---- the suggestions model: one button per model in MEETING_COPILOT_MODELS (ai_model.models) under the header,
+// the current one pressed; a tap starts a fresh AI on that model. When the AI answered nothing for
+// ai_model.silent_min rounds in a row while people spoke (not "slow": it answers, with empty lists), the
+// "AI silent" notice offers the other models too.
+let modelBusy = false, barTimer = null;
+const modelLabel = name => name.charAt(0).toUpperCase() + name.slice(1);
+function modelButtons(el, names, current, title) {
+  const key = JSON.stringify([names, current, modelBusy]);
+  if (el.dataset.key === key) return;
+  el.dataset.key = key;
+  el.innerHTML = names.map(n => `<button type="button" data-model="${esc(n)}" aria-pressed="${n === current}"` +
+    `${modelBusy ? " disabled" : ""} title="${esc(title(n))}">${esc(modelLabel(n))}</button>`).join("");
+}
+function barNote(text, warn) {
+  const el = document.getElementById("barmsg");
+  el.textContent = text; el.className = warn ? "warn" : ""; el.style.display = text ? "block" : "none";
+  clearTimeout(barTimer);
+  if (text) barTimer = setTimeout(() => barNote(""), 6000);
+}
 function modelUI(m) {
   const box = document.getElementById("silent");
-  box.style.display = m && (m.show || modelMsg) ? "flex" : "none";
+  box.style.display = m && m.show ? "flex" : "none";
   if (!m) return;
-  document.getElementById("silentmsg").textContent = modelMsg ||
-    `AI silent: no suggestions for ${m.silent} rounds while people speak (model: ${m.current}).`;
-  const b = document.getElementById("model");
-  b.disabled = modelBusy;
-  // right after a switch the button is hidden, so a second tap does not throw the fresh AI away
-  b.style.display = m.next && m.next !== m.current && !modelOk ? "inline-block" : "none";
-  b.textContent = modelBusy ? "Switching…" : `Switch AI model: ${m.current} → ${m.next}`;
+  const names = m.models && m.models.length ? m.models : [m.current];
+  // one model only: nothing to switch to, so no buttons
+  for (const id of ["models", "modelslbl"]) document.getElementById(id).style.display = names.length > 1 ? "" : "none";
+  modelButtons(document.getElementById("models"), names, m.current, n => n === m.current
+    ? "The suggestions come from this model now" : `Start a new AI on ${n}, without the earlier conversation`);
+  document.getElementById("silentmsg").textContent =
+    `AI silent: no suggestions for ${m.silent} rounds while people speak (model: ${m.current}).` +
+    (names.length > 1 ? " Try:" : "");
+  modelButtons(document.getElementById("silentmodels"), names.filter(n => n !== m.current), m.current,
+    n => `Start a new AI on ${n}, without the earlier conversation`);
 }
-document.getElementById("model").onclick = async () => {
+async function switchModel(to) {
   const m = last.ai_model || {};
-  if (modelBusy || !m.current) return;
+  // a tap on the model already in use, or while a switch is on its way, does nothing: a second request would
+  // throw the fresh AI away (the server also refuses a "from" that is no longer the model: 409)
+  if (modelBusy || !m.current || to === m.current) return;
   modelBusy = true; modelUI(m);
   let r = null, d = {};
-  try { r = await post("/model", { from: m.current }); d = await r.json(); } catch {}
+  try {
+    r = await post("/model", { from: m.current, to });
+    if (r.status === 401) { location.reload(); return; }   // logged out: the login page asks for a code
+    d = await r.json();
+  } catch {}
   modelBusy = false;
-  modelOk = !!(r && r.ok);
-  modelMsg = modelOk ? `New AI on ${d.model}: the next answers come from it.`
-    : r && r.status === 409 ? `The model was already switched: now ${d.model || "?"}.` : "did not work, try again";
-  clearTimeout(modelTimer);
-  modelTimer = setTimeout(() => { modelMsg = ""; modelOk = false; modelUI(last.ai_model); }, 6000);
+  if (r && r.ok) {
+    m.current = d.model; m.show = false;   // pressed at once, before the next /state
+    barNote(`New AI on ${d.model}: the next answers come from it.`);
+  } else {
+    barNote(r && r.status === 409 ? `The model was already switched: now ${d.model || "?"}.` : "did not work, try again", true);
+  }
+  modelUI(m);
   refresh();
+}
+for (const id of ["models", "silentmodels"])
+  document.getElementById(id).onclick = ev => {
+    const b = ev.target.closest("button[data-model]");
+    if (b) switchModel(b.dataset.model);
+  };
+
+// ---- Clear: the cards and lines shown now leave the page, on every device (the Mac keeps a marker); nothing
+// is deleted, and what comes later shows as usual
+let clearBusy = false;
+document.getElementById("clear").onclick = async () => {
+  if (clearBusy) return;
+  clearBusy = true;
+  const b = document.getElementById("clear");
+  b.disabled = true;
+  let ok = false;
+  try {
+    const r = await post("/clear", {});
+    if (r.status === 401) { location.reload(); return; }   // logged out: the login page asks for a code
+    ok = r.ok;
+  } catch {}
+  if (!ok) barNote("Clear did not work, try again", true);
+  await refresh();
+  clearBusy = false;
+  b.disabled = false;
 };
 
 const post = (path, body, keepalive) =>

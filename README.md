@@ -9,6 +9,13 @@ A live meeting copilot for macOS. While a meeting is recording in the [Muesli](h
 - **Warnings** (no AI): long monologue, talking most of the last 5 minutes, few questions, speaking too fast. The
   first three only when someone else was heard: with one microphone for the whole room (every line "You") or
   voices told apart by sound, they say nothing.
+- **Model buttons and Clear**, in a bar under the header: one button per model in `MEETING_COPILOT_MODELS`
+  (Sonnet · Opus · Haiku by default), the one the suggestions come from now pressed; a tap starts a fresh AI
+  on that model straight away (see `MEETING_COPILOT_MODELS`). **Clear** takes the cards (Say this, Ask this,
+  Corrections, Relevant facts, Look answers) and the transcript lines off the page, on every device, also
+  after a reload (the transcript lines come back if the copilot restarts or Muesli pauses and resumes the meeting); what comes later shows as usual (a card the AI already made is not made again after a
+  Clear, as before it). Nothing is deleted: the saved session, the log and the
+  meeting notes keep every item. It only clears when you tap it.
 
 The AI runs through `claude -p` (Claude Code), so it uses your Claude Code login. Suggestions about every 25 s, fact search about every 45 s (with a TypeSafe key an answer takes about 1-5 s instead of 10-19 s: see [Fast fact search](#fast-fact-search)).
 
@@ -213,9 +220,9 @@ Every key:
 | `MEETING_COPILOT_ASSIST_S`, `_DATA_S`, `_POLL_S` | `25`, `45`, `5` | Intervals in seconds. `POLL_S` is the longest wait between two reads of Muesli: the copilot looks at Muesli's database files every 0.1 s and reads at once when Muesli writes |
 | `MEETING_COPILOT_ASSIST_LINE_S` | `ASSIST_S` | Seconds since the last suggestions round started before a new transcript line starts the next one (`0`: as soon as the line arrives, or right after the round running). `ASSIST_S` still spaces the rounds a new screen or camera frame starts alone |
 | `MEETING_COPILOT_PERSISTENT_AI` | `1` | `1`: one kept-open `claude` process per meeting for the suggestions (see "The kept-open AI process"). `0`: a new `claude -p` per round |
-| `MEETING_COPILOT_SILENT_ROUNDS` | `5` | "AI silent" notice on the page: after this many suggestions rounds in a row where people spoke and no suggestion came (empty lists, an answer that was not JSON, or a failed round; apart from the slow-AI signs), and `SILENT_S` since the first of them, the page says so and shows "Switch AI model". `0`: never |
+| `MEETING_COPILOT_SILENT_ROUNDS` | `5` | "AI silent" notice on the page: after this many suggestions rounds in a row where people spoke and no suggestion came (empty lists, an answer that was not JSON, or a failed round; apart from the slow-AI signs), and `SILENT_S` since the first of them, the page says so and offers the other models as buttons. `0`: never |
 | `MEETING_COPILOT_SILENT_S` | `120` | ... and only once no suggestion came for this long. Rounds run every few seconds, so 5 empty rounds alone is a normal pause: in a 25-minute meeting with suggestions every 8 s (median, 64 s at most) the rounds-only rule still fired 16 times |
-| `MEETING_COPILOT_MODELS` | `sonnet,opus,haiku` | The models "Switch AI model" goes through, in order, back to the first after the last. Each switch starts a fresh suggestions process with the next model, without the earlier conversation (seeded with the goals and the recent transcript, as after any replacement). `MEETING_COPILOT_MODEL` is where it starts. Until a restart; the fact search keeps its model, and Look too unless `MEETING_COPILOT_LOOK_FAST_MODEL` is empty (then it follows `MODEL`) |
+| `MEETING_COPILOT_MODELS` | `sonnet,opus,haiku` | The model buttons under the page header, one per model, in this order (the "AI silent" notice offers the others too). A tap switches straight to that model: a fresh suggestions process, without the earlier conversation (seeded with the goals and the recent transcript, as after any replacement). `MEETING_COPILOT_MODEL` is where it starts. Until a restart; the fact search keeps its model, and Look too unless `MEETING_COPILOT_LOOK_FAST_MODEL` is empty (then it follows `MODEL`) |
 | `MEETING_COPILOT_AI_FIRST_BYTE_S`, `_AI_ROUND_S` | `6`, `10` | Watchdog of a suggestions round on the kept-open process: seconds to the API's first byte, and to the answer |
 | `MEETING_COPILOT_REMOTE` | empty (off) | The command that starts `claude` on another machine, e.g. `ssh myserver docker exec -i copilot-ai claude`: the AI calls run there, and here while it does not answer. See [Run the AI on a server](#run-the-ai-on-a-server) |
 | `MEETING_COPILOT_REMOTE_PATHS` | empty | `local=remote` folder pairs (separated by `:`) that map the search folders to their copies on that machine |
