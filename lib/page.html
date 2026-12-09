@@ -792,7 +792,7 @@ function docUI(e) {
   const sel = document.getElementById("docsel"), name = document.getElementById("docname");
   const p = document.getElementById("prepdir");
   if (!prepBusy && document.activeElement !== p) p.value = e.prep_dir || "";
-  p.placeholder = e.prep_dir_default ? `default: ${e.prep_dir_default}` : "off";
+  p.placeholder = e.prep_dir_default ? `empty: off · config: ${e.prep_dir_default}` : "off";
   const on = !!e.prep_dir;
   row.style.display = msg.style.display = on ? "" : "none";
   const d = e.doc;
@@ -817,11 +817,11 @@ function docUI(e) {
     bits.push(d.auto ? `picked by itself (${d.why || "name match"})` : "picked by you");
     if (d.error) bits.push(d.error);
     else if (d.chars) bits.push(d.long ? `${d.chars.toLocaleString()} characters: the AI reads its start every round and the fact search looks in all of it first` : "the AI reads all of it every round");
-  } else if (!e.doc_manual_none) bits.push(docList && !docList.length ? "no Markdown files in the prep folder" : "no doc matches the meeting yet");
+  } else if (!e.doc_manual_none) bits.push(e.prep_missing ? "the prep folder is not there (yet)" : docList && !docList.length ? "no Markdown files in the prep folder" : "no doc matches the meeting yet");
   if (e.calendar_msg) bits.push(e.calendar_msg);
   if (docErr) bits.unshift(docErr);
   msg.textContent = bits.join(" · ");
-  msg.className = docErr || d && d.error || e.calendar_msg ? "warn" : "";
+  msg.className = docErr || d && d.error || e.calendar_msg || e.prep_missing ? "warn" : "";
 }
 document.getElementById("docsel").addEventListener("focus", () => docLoad());
 document.getElementById("ctx").addEventListener("toggle", ev => { if (ev.target.open) docLoad(); });

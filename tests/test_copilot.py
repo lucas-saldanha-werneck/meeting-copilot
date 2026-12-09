@@ -8609,6 +8609,7 @@ class MeetingDoc(unittest.TestCase):
         t = ev[0]["end"] - 300
         self.assertEqual(copilot.calendar_titles(ev + [nxt], t, 900), ["Next one", "Globex interview"])
         self.assertEqual(copilot.calendar_titles(ev + [nxt], t, 900, live=True), ["Globex interview"])
+        self.assertEqual(copilot.calendar_titles([nxt], t, 900, live=True), [])   # running over: not the next one
         self.assertEqual(copilot.parse_calendar(b"[info] profile default\n" + out[out.index(b"{"):])[0]["title"],
                          "Globex interview")
         self.assertEqual(copilot.parse_calendar(b"[1] done\n" + out[out.index(b"{"):])[0]["title"], "Globex interview")
@@ -8659,10 +8660,11 @@ class MeetingDoc(unittest.TestCase):
 
     def test_doc_goes_into_the_prompt_whole_or_its_start(self):
         copilot.set_doc(os.path.join(self.prep, "globex-interview.md"))
-        ctx = copilot.meeting_context()
+        ctx = copilot.meeting_context(say=True)
         self.assertIn("## MEETING DOC (globex-interview.md)", ctx)
         self.assertIn("Globex: say the 42% story.", ctx)
         self.assertIn('base "say" on it first', ctx)
+        self.assertNotIn('"say"', copilot.meeting_context())   # the fact search and Ask have no "say"
         self.assertNotIn("first 12000", ctx)
         big = os.path.join(self.prep, "big.md")
         with open(big, "w") as f:
@@ -8725,6 +8727,18 @@ class MeetingDoc(unittest.TestCase):
         self.assertEqual([str(d) for d in copilot.tool_dirs()], [notes])
         self.assertNotIn(self.prep, copilot.data_sources_text())
 
+    def test_restart_reads_the_saved_doc(self):
+        copilot.CONTEXT_ON = True
+        doc = os.path.join(self.prep, "globex-interview.md")
+        copilot.set_doc(doc)
+        self.addCleanup(setattr, copilot, "DOC", copilot.DOC)
+        copilot.E, copilot.DOC = copilot.State(), copilot.DocText()
+        copilot.load_context()
+        with unittest.mock.patch.object(copilot.PREP_WAKE, "wait", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                copilot.prep_loop()
+        self.assertIn("42%", copilot.DOC.get()[1])
+
     def test_rank_boost(self):
         f = copilot.factrank
         self.assertTrue(f.under("/a/b/c.md", "/a/b") and f.under("/a/b", "/a/b/") and not f.under("/a/bc", "/a/b"))
@@ -8760,8 +8774,9 @@ class MeetingDoc(unittest.TestCase):
         copilot.load_page_settings()
         self.assertEqual(copilot.S.prep_dir, "")
         s = copilot.Settings({"MEETING_COPILOT_PREP_DIR": os.path.join(self.t, "none")})
-        self.assertEqual(s.prep_dir, "")
-        self.assertTrue(any("prep folder" in n for n in s.notices))
+        self.assertEqual(s.prep_dir, os.path.join(self.t, "none"))   # kept: a cloud folder may come later
+        self.assertTrue(any("not found for now" in n for n in s.notices))
+        self.assertEqual(copilot.Settings({"MEETING_COPILOT_PREP_DIR": "relative"}).prep_dir, "")
 
 
 class PageSettings(unittest.TestCase):
