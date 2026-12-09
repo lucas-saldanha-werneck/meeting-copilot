@@ -42,6 +42,13 @@
   textarea { width: 100%; background: var(--card); color: var(--txt); border: 1px solid var(--line); border-radius: 8px; padding: 8px; font: inherit; }
   button { background: #2b3242; color: var(--txt); border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
   .goal.ok { color: var(--data); text-decoration: line-through; }
+  #docrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 10px 0 4px; }
+  #docsel { flex: 0 1 520px; min-width: 0; max-width: 100%; background: var(--card); color: var(--txt); border: 1px solid var(--line); border-radius: 8px; padding: 6px; font: inherit; }
+  #docmsg { color: var(--dim); font-size: 12px; margin: 0 0 4px; overflow-wrap: anywhere; }
+  #docmsg.warn { color: var(--corr); }
+  #docname { color: var(--txt); }
+  #prepdir { flex: 1 1 200px; min-width: 0; max-width: 520px; }
+  @media (pointer: coarse) { #docsel { font-size: 16px; } }
   #lines { color: var(--dim); font-size: 12px; padding: 0 16px 8px; }
   .x { float: right; background: none; color: var(--dim); padding: 0 4px; }
   #ai { display: none; }
@@ -150,6 +157,10 @@
     <input id="qword" maxlength="40" autocomplete="off" size="14">
     <button>Save</button> <span id="qwmsg" class="note"></span></form>
   <div class="note">A line that starts with this word is a question for the copilot. Empty: off.</div>
+  <form class="row" id="prepform"><label for="prepdir">Prep folder</label>
+    <input id="prepdir" maxlength="1000" autocomplete="off" spellcheck="false" size="28">
+    <button>Save</button> <span id="prepmsg" class="note"></span></form>
+  <div class="note">A folder on the Mac with a Markdown doc for each meeting (subfolders too). Empty: off.</div>
 </section>
 
 <div id="campanel">
@@ -171,7 +182,10 @@
 </section>
 
 <details id="ctx">
-  <summary>Objective and goals for this meeting</summary>
+  <summary>Meeting doc, objective and goals <span id="docname"></span></summary>
+  <div id="docrow"><label for="docsel">Meeting doc</label>
+    <select id="docsel" title="A Markdown file you prepared for this meeting: the AI reads it every round"></select></div>
+  <div id="docmsg" role="status"></div>
   <p><textarea id="goal" rows="2" placeholder="What do you want out of this meeting?"></textarea></p>
   <p><textarea id="goalsTxt" rows="4" placeholder="One goal per line"></textarea></p>
   <button id="save">Save</button> <span id="saved" class="empty"></span>
@@ -245,6 +259,7 @@ async function refresh(wait) {
   cameraUI(e, v);
   micUI(e);
   ownUI(e);
+  docUI(e);
   lookUI(e);
   langUI(e.language, langAt);
   modelUI(e.ai_model);
@@ -764,6 +779,71 @@ function ownUI(e) {
   if (!(o.capture && mine)) { if (own.stream || own.rec) ownStop(); own.denied = false; own.retryAt = 0; return; }
   if (!own.stream && !own.busy && !own.denied && Date.now() >= own.retryAt) ownOpen();
 }
+// ---- meeting doc: the list comes from /docs (read when the list is opened or the folder changes); /state says
+// which doc is in use and why
+let docList = null, docDir = null, docBusy = false, prepBusy = false;
+async function docLoad() {
+  try { const r = await fetch("/docs"); if (r.ok) { const d = await r.json(); docList = d.docs || []; docDir = d.prep_dir; } } catch {}
+  docUI(last);
+}
+function docUI(e) {
+  if (!e || e.prep_dir === undefined) return;
+  const row = document.getElementById("docrow"), msg = document.getElementById("docmsg");
+  const sel = document.getElementById("docsel"), name = document.getElementById("docname");
+  const p = document.getElementById("prepdir");
+  if (!prepBusy && document.activeElement !== p) p.value = e.prep_dir || "";
+  p.placeholder = e.prep_dir_default ? `default: ${e.prep_dir_default}` : "off";
+  const on = !!e.prep_dir;
+  row.style.display = msg.style.display = on ? "" : "none";
+  const d = e.doc;
+  name.textContent = d ? "· " + d.path.split("/").pop() : "";
+  if (!on) return;
+  if (docDir !== e.prep_dir && !docBusy) { docBusy = true; docDir = e.prep_dir; docLoad().finally(() => docBusy = false); }
+  const cur = d && !d.auto ? "f:" + d.path : e.doc_manual_none ? "none" : "auto";
+  const list = (docList || []).slice();
+  if (d && !list.some(x => x.path === d.path)) list.unshift({ path: d.path });
+  const auto = d && d.auto ? `Automatic: ${d.path}` : e.calendar ? "Automatic (calendar)" : "Automatic (meeting title)";
+  const key = JSON.stringify([auto, list.map(x => x.path)]);
+  if (sel.dataset.key !== key) {
+    sel.dataset.key = key;
+    sel.innerHTML = `<option value="auto">${esc(auto)}</option><option value="none">None</option>` +
+      list.map(x => `<option value="f:${esc(x.path)}">${esc(x.path)}${x.mtime ? " · " + new Date(x.mtime * 1000).toLocaleDateString() : ""}</option>`).join("");
+  }
+  if (document.activeElement !== sel) sel.value = cur;
+  const bits = [];
+  if (d) {
+    bits.push(d.auto ? `picked by itself (${d.why || "name match"})` : "picked by you");
+    if (d.error) bits.push(d.error);
+    else if (d.chars) bits.push(d.long ? `${d.chars.toLocaleString()} characters: the AI reads its start every round and the fact search looks in all of it first` : "the AI reads all of it every round");
+  } else if (!e.doc_manual_none) bits.push(docList && !docList.length ? "no Markdown files in the prep folder" : "no doc matches the meeting yet");
+  if (e.calendar_msg) bits.push(e.calendar_msg);
+  msg.textContent = bits.join(" · ");
+  msg.className = d && d.error || e.calendar_msg ? "warn" : "";
+}
+document.getElementById("docsel").addEventListener("focus", () => docLoad());
+document.getElementById("ctx").addEventListener("toggle", ev => { if (ev.target.open) docLoad(); });
+document.getElementById("docsel").onchange = async ev => {
+  const v = ev.target.value;
+  const body = v === "auto" ? { auto: true } : v === "none" ? { path: "" } : { path: v.slice(2) };
+  let ok = false;
+  try { ok = (await post("/doc", body)).ok; } catch {}
+  if (!ok) document.getElementById("docmsg").textContent = "did not work, try again";
+  ev.target.blur();
+  refresh();
+};
+document.getElementById("prepform").onsubmit = async ev => {
+  ev.preventDefault();
+  const p = document.getElementById("prepdir"), m = document.getElementById("prepmsg");
+  prepBusy = true;
+  let r = null;
+  try { r = await post("/settings", { prep_dir: p.value.trim() }); } catch {}
+  prepBusy = false;
+  m.textContent = r && r.ok ? "saved" : r ? await r.text() : "did not work, try again";
+  setTimeout(() => m.textContent = "", 4000);
+  p.blur();
+  docDir = null;
+  refresh();
+};
 document.getElementById("gearbtn").onclick = () => {
   const g = document.getElementById("gear"), open = !g.classList.contains("open");
   g.classList.toggle("open", open);

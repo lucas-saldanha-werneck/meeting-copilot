@@ -8535,6 +8535,193 @@ class MuesliNotesSection(unittest.TestCase):
         self.assertFalse(s.notes_on)
 
 
+class MeetingDoc(unittest.TestCase):
+    """0.37.0: a Markdown doc prepared for the meeting, picked on the page or by the calendar: whole in every
+    prompt, and the first place the fact search looks (with the priority folders, past meetings)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = os.path.realpath(self.tmp.name)
+        self.prep = os.path.join(self.t, "prep")
+        os.makedirs(os.path.join(self.prep, "acme-corp"))
+        os.makedirs(os.path.join(self.prep, ".hidden"))
+        self.files = {"globex-interview.md": "Globex: say the 42% story.", "acme-corp/acme-topics.md": "ACME notes",
+                      "README.md": "not a doc", "triage.html": "<p>x</p>", ".hidden/x.md": "x", "notes.txt": "t"}
+        for i, (rel, text) in enumerate(self.files.items()):
+            p = os.path.join(self.prep, rel)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.utime(p, (1_700_000_000 + i * 100, 1_700_000_000 + i * 100))
+        self.old = (copilot.S, copilot.E, copilot.CONTEXT_ON)
+        self.addCleanup(self.restore)
+        copilot.S = copilot.Settings({"MEETING_COPILOT_PREP_DIR": self.prep, "MEETING_COPILOT_DATA_DIR": self.t})
+        copilot.E = copilot.State()
+        copilot.DOC.load("")
+
+    def restore(self):
+        copilot.S, copilot.E, copilot.CONTEXT_ON = self.old
+        copilot.DOC.load("")
+        copilot.CAL.events, copilot.CAL.msg = [], ""
+
+    def test_list_docs_markdown_only_newest_first(self):
+        got = [d["path"] for d in copilot.list_docs(self.prep)]
+        self.assertEqual(got, ["notes.txt", "acme-corp/acme-topics.md", "globex-interview.md"])
+        self.assertEqual(copilot.list_docs(os.path.join(self.t, "none")), [])
+        self.assertEqual(copilot.list_docs(""), [])
+
+    def test_doc_path_stays_inside_the_folder(self):
+        ok = copilot.doc_path(self.prep, "acme-corp/acme-topics.md")
+        self.assertEqual(ok, os.path.join(self.prep, "acme-corp", "acme-topics.md"))
+        outside = os.path.join(self.t, "secret.md")
+        with open(outside, "w") as f:
+            f.write("s")
+        for bad in ("../secret.md", outside, "triage.html", "", None, "missing.md", "acme-corp"):
+            self.assertIsNone(copilot.doc_path(self.prep, bad), bad)
+
+    def test_name_match_picks_the_doc(self):
+        docs = copilot.list_docs(self.prep)
+        self.assertEqual(copilot.doc_match(["Lucas and Ana - Globex Interview"], docs),
+                         ("globex-interview.md", "Lucas and Ana - Globex Interview"))
+        self.assertEqual(copilot.doc_match(["Dentist", "\U0001F441 ACME Corp call"], docs)[0], "acme-corp/acme-topics.md")
+        self.assertIsNone(copilot.doc_match(["Swimming"], docs))
+        self.assertIsNone(copilot.doc_match(["Interview"], docs))   # a word every meeting has names none
+
+    def test_calendar_output_and_the_event_now(self):
+        out = (b"Using keyring backend: file\n" + json.dumps({"items": [
+            {"summary": "Globex interview", "start": {"dateTime": "2026-12-09T12:30:00-03:00"},
+             "end": {"dateTime": "2026-12-09T13:30:00-03:00"}},
+            {"summary": "Holiday", "start": {"date": "2026-12-09"}, "end": {"date": "2026-12-10"}},
+            {"summary": "Gone", "status": "cancelled", "start": {"dateTime": "2026-12-09T12:30:00-03:00"},
+             "end": {"dateTime": "2026-12-09T13:00:00-03:00"}}]}).encode())
+        ev = copilot.parse_calendar(out)
+        self.assertEqual([e["title"] for e in ev], ["Globex interview"])
+        start = ev[0]["start"]
+        self.assertEqual(copilot.calendar_titles(ev, start - 600, 900), ["Globex interview"])   # in 10 min
+        self.assertEqual(copilot.calendar_titles(ev, start - 1800, 900), [])                    # in 30 min
+        self.assertEqual(copilot.calendar_titles(ev, start + 3600, 900), [])                    # over
+        with self.assertRaises(ValueError):
+            copilot.parse_calendar(b'{"error": {"code": 403, "message": "insufficient scopes"}}')
+        with self.assertRaises(ValueError):
+            copilot.parse_calendar(b"nothing here")
+
+    def test_automatic_pick_and_a_pick_by_hand_wins(self):
+        t = copilot.now()
+        copilot.S.calendar_cmd = ["cal"]
+        copilot.CAL.events = [{"title": "ACME corp sync", "start": t - 60, "end": t + 3600}]
+        copilot.auto_doc()
+        self.assertEqual(copilot.E.doc["path"], os.path.join(self.prep, "acme-corp", "acme-topics.md"))
+        self.assertTrue(copilot.E.doc["auto"])
+        self.assertEqual(copilot.DOC.get()[1], "ACME notes")
+        copilot.set_doc(os.path.join(self.prep, "globex-interview.md"))
+        copilot.auto_doc()
+        self.assertEqual(os.path.basename(copilot.E.doc["path"]), "globex-interview.md")
+        copilot.set_doc("")                         # none, on purpose: no automatic pick either
+        copilot.auto_doc()
+        self.assertEqual(copilot.E.doc["path"], "")
+        copilot.set_doc(None)                       # back to automatic
+        copilot.auto_doc()
+        self.assertTrue(copilot.E.doc["auto"])
+
+    def test_doc_goes_into_the_prompt_whole_or_its_start(self):
+        copilot.set_doc(os.path.join(self.prep, "globex-interview.md"))
+        ctx = copilot.meeting_context()
+        self.assertIn("## MEETING DOC (globex-interview.md)", ctx)
+        self.assertIn("Globex: say the 42% story.", ctx)
+        self.assertIn('base "say" on it first', ctx)
+        self.assertNotIn("first 12000", ctx)
+        big = os.path.join(self.prep, "big.md")
+        with open(big, "w") as f:
+            f.write("x" * (copilot.DOC_INLINE_CHARS + 500))
+        copilot.set_doc(big)
+        ctx = copilot.meeting_context()
+        self.assertIn(f"only its first {copilot.DOC_INLINE_CHARS} characters", ctx)
+        self.assertNotIn("x" * (copilot.DOC_INLINE_CHARS + 1), ctx)
+        pub = copilot.doc_public()
+        self.assertTrue(pub["doc"]["long"])
+        copilot.set_doc("")
+        self.assertNotIn("MEETING DOC", copilot.meeting_context())
+
+    def test_kept_open_process_gets_a_changed_doc(self):
+        sess = type(copilot.SESSION)()
+        copilot.set_doc(os.path.join(self.prep, "globex-interview.md"))
+        sig = ("", [], copilot.doc_sig())
+        sess.goals_sent = sig
+        snap = {"lines": [], "seen": 0, "shown": [], "ctx": "c", "goals": "", "gsig": sig, "doc": copilot.doc_block()}
+        self.assertNotIn("MEETING DOC", sess._message(snap, False)[0])
+        copilot.set_doc(os.path.join(self.prep, "acme-corp", "acme-topics.md"))
+        snap.update(gsig=("", [], copilot.doc_sig()), doc=copilot.doc_block())
+        msg = sess._message(snap, False)[0]
+        self.assertIn("ACME notes", msg)
+        self.assertNotIn("changed the objective", msg)
+
+    def test_fact_search_looks_in_the_doc_and_past_meetings_first(self):
+        notes, past = os.path.join(self.t, "notes"), os.path.join(self.t, "past")
+        os.makedirs(notes)
+        os.makedirs(past)
+        for folder, text in ((notes, "Zorblax budget is 10 thousand."), (past, "Zorblax budget was 12 thousand."),
+                             (self.prep, "Zorblax budget: say 15 thousand.")):
+            with open(os.path.join(folder, "a.md"), "w") as f:
+                f.write(text + "\n")
+        copilot.S = copilot.Settings({"MEETING_COPILOT_SEARCH_DIRS": notes, "MEETING_COPILOT_PRIORITY_DIRS": past,
+                                      "MEETING_COPILOT_PREP_DIR": self.prep})
+        dirs, boosts, local = copilot.fact_dirs()
+        self.assertEqual([str(d) for d in dirs], [past, notes])
+        out = copilot.fact_search(["zorblax", "budget"], dirs, [], 5, rg=None, boosts=boosts, local=local)
+        self.assertEqual([o["text"] for o in out][:2], ["Zorblax budget was 12 thousand.", "Zorblax budget is 10 thousand."])
+        copilot.set_doc(os.path.join(self.prep, "a.md"))
+        dirs, boosts, local = copilot.fact_dirs()
+        self.assertEqual(str(dirs[0]), os.path.join(self.prep, "a.md"))
+        out = copilot.fact_search(["zorblax", "budget"], dirs, [], 5, rg=None, boosts=boosts, local=local)
+        self.assertEqual(out[0]["text"], "Zorblax budget: say 15 thousand.")
+        # a priority folder inside a search folder is not searched twice, only scores more
+        copilot.S = copilot.Settings({"MEETING_COPILOT_SEARCH_DIRS": self.t, "MEETING_COPILOT_PRIORITY_DIRS": past})
+        copilot.DOC.load("")
+        dirs, boosts, local = copilot.fact_dirs()
+        self.assertEqual([str(d) for d in dirs], [self.t])
+        self.assertEqual(local, ())
+        out = copilot.fact_search(["zorblax", "budget"], dirs, [], 5, rg=None, boosts=boosts, local=local)
+        self.assertEqual(out[0]["text"], "Zorblax budget was 12 thousand.")
+
+    def test_rank_boost(self):
+        f = copilot.factrank
+        self.assertTrue(f.under("/a/b/c.md", "/a/b") and f.under("/a/b", "/a/b/") and not f.under("/a/bc", "/a/b"))
+        self.assertTrue(f.under("C:\\n\\x.md", "C:\\n"))
+        self.assertEqual(f.boost("/a/b/c.md", [["/a", 2.0], ["/a/b/c.md", 3.0]]), 3.0)
+        self.assertEqual(f.boost("/z.md", [["/a", 2.0]]), 1.0)
+
+    def test_saved_with_the_context_and_given_back(self):
+        copilot.CONTEXT_ON = True
+        doc = os.path.join(self.prep, "globex-interview.md")
+        copilot.set_doc(doc)
+        copilot.E = copilot.State()
+        copilot.load_context()
+        self.assertEqual(copilot.E.doc["path"], doc)
+        copilot.S.prep_dir = os.path.join(self.prep, "acme-corp")   # another folder now: the doc does not count
+        copilot.E = copilot.State()
+        copilot.load_context()
+        self.assertIsNone(copilot.E.doc)
+
+    def test_prep_folder_from_the_page(self):
+        copilot.CONTEXT_ON = True
+        other = os.path.join(self.prep, "acme-corp")
+        self.assertEqual(copilot.prep_dir_value(other), other)
+        self.assertEqual(copilot.prep_dir_value(""), "")
+        for bad in ("relative/path", os.path.join(self.t, "none"), None, 3, "x" * 1001):
+            self.assertIsNone(copilot.prep_dir_value(bad), bad)
+        copilot.set_page_settings(prep_dir=other)
+        self.assertEqual(copilot.S.prep_dir, other)
+        copilot.S = copilot.Settings({"MEETING_COPILOT_PREP_DIR": self.prep, "MEETING_COPILOT_DATA_DIR": self.t})
+        copilot.load_page_settings()
+        self.assertEqual(copilot.S.prep_dir, other)
+        copilot.S = copilot.Settings({"MEETING_COPILOT_DATA_DIR": self.t})   # the config changed since: it wins
+        copilot.load_page_settings()
+        self.assertEqual(copilot.S.prep_dir, "")
+        s = copilot.Settings({"MEETING_COPILOT_PREP_DIR": os.path.join(self.t, "none")})
+        self.assertEqual(s.prep_dir, "")
+        self.assertTrue(any("prep folder" in n for n in s.notices))
+
+
 class PageSettings(unittest.TestCase):
     """0.28.0: the ⚙ sets the own transcription mode and the question word, saved on the Mac; a config changed
     since wins."""
