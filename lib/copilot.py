@@ -1648,14 +1648,6 @@ def clock(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
 
 
-def _line_start(f: dict) -> float:
-    """A transcript line's start, in seconds from the meeting start (0 when it has none)."""
-    try:
-        return float(f.get("start") or 0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
 class State:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -1697,18 +1689,17 @@ class State:
         self.look_items: list[dict] = []     # {kind, text, ts, q?}
         self.look_used: list[dict] = []      # {id, ts} of the frames in the last answer
         self.look_msg = ""
-        # CLEAR on the page: (meeting id, start second of the latest transcript line) when it was tapped: the
-        # lines spoken up to then stay off the page, also after the meeting ended and when the same meeting is
-        # read again (a pause: the lines keep their start); the cleared cards carry "cleared": True. Kept on
-        # the Mac so a reload or another device does not bring them back; the saved session and the notes
-        # still have everything.
-        self.lines_cleared: tuple | None = None
-        self.lines_for = None   # the meeting the lines belong to (set by reset; kept when the meeting ends)
+        # CLEAR on the page: the cleared cards carry "cleared": True, the cleared transcript lines are in
+        # lines_cleared (see reset). Kept on the Mac so a reload or another device does not bring them back,
+        # until a restart; the saved session and the notes still have everything.
         self.reset(None)
 
     def reset(self, meeting: dict | None) -> None:
         self.meeting = meeting            # {id, title, start}
-        self.lines_for = (meeting or {}).get("id")
+        # id(line) -> line, for the lines on the page when "Clear" was tapped (the dict keeps each one alive, so
+        # its id is never reused). By object, not by id or time: the two transcripts' ids and clocks differ.
+        # The same meeting read again (a pause) brings new line objects, so its old lines show again.
+        self.lines_cleared: dict[int, dict] = {}
         self.lines: list[dict] = []       # {id, who, start, end, text}, src "own" for the own transcription's
         self.last_id = 0
         self.muesli_last = 0              # the last Muesli line read (its id in Muesli's database)
@@ -1784,23 +1775,23 @@ class State:
                     if not d.get("cleared"):
                         d["cleared"] = True
                         n += 1
-            if self.lines:
-                self.lines_cleared = (self.lines_for, max(_line_start(f) for f in self.lines))
-        print(f"{clock(now())} page cleared ({n} cards off the page; nothing deleted)", flush=True)
+            for f in self.lines:
+                self.lines_cleared[id(f)] = f
+        print(f"{clock(now())} page cleared ({n} items hidden; nothing deleted)", flush=True)
         return n
 
     def shown_lines(self, n: int) -> list[dict]:
-        """The latest `n` transcript lines spoken after the last "Clear" (any line of another meeting). Call
-        with the lock held."""
-        mark = self.lines_cleared
-        if mark is None or mark[0] != self.lines_for:
+        """The latest `n` transcript lines that came after the last "Clear". Call with the lock held."""
+        cleared = self.lines_cleared
+        if not cleared:
             return self.lines[-n:]
         out: list[dict] = []
-        for f in reversed(self.lines[-200:]):   # lines come about in order: no need to go further back
-            if _line_start(f) > mark[1]:
-                out.append(f)
-                if len(out) >= n:
-                    break
+        for f in reversed(self.lines):
+            if id(f) in cleared:
+                break   # every line before a cleared one was on the page at the Clear too
+            out.append(f)
+            if len(out) >= n:
+                break
         return out[::-1]
 
     def public(self, full: bool = False) -> dict:

@@ -264,11 +264,10 @@ class Logic(unittest.TestCase):
         # the meeting ends (the lines stay): the cleared ones stay off the page
         e.meeting = None
         self.assertEqual(e.public()["lines"], [])
-        # the same meeting read again (a pause; ids may differ): the lines spoken up to the Clear stay off
-        e.reset({"id": 1, "title": "t", "start": 0})
-        e.lines.extend([{"id": 1, "who": "Others", "text": "next", "start": 9.0},
-                        {"id": 2, "who": "You", "text": "after", "start": 12.0}])
-        self.assertEqual([f["text"] for f in e.public()["lines"]], ["after"])
+        # a line with the same start as a cleared one, or none, shows: lines are told apart by object
+        e.lines.extend([{"id": 4, "who": "You", "text": "same second", "start": 9.0},
+                        {"id": 5, "who": "You", "text": "no start"}])
+        self.assertEqual([f["text"] for f in e.public()["lines"]], ["same second", "no start"])
         e.reset({"id": 2, "title": "t2", "start": 0})                 # a new meeting: its lines show
         e.lines.append({"id": 1, "who": "Others", "text": "new meeting", "start": 1.0})
         self.assertEqual([f["text"] for f in e.public()["lines"]], ["new meeting"])
