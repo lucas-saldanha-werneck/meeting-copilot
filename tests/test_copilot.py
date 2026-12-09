@@ -6973,10 +6973,12 @@ class Live(unittest.TestCase):
         self.assertEqual(self.state()["ai_model"]["current"], "sonnet")
         self.assertIn("suggestions model switched on the page: opus -> sonnet", self.log())
         # Clear: the cards leave the page (every device: it is kept on the Mac), nothing is deleted
-        self.assertTrue(self.state()["say"])
+        before = self.state()
+        self.assertTrue(before["say"])
         self.assertEqual(self.post("/clear", {}), 200)
-        st = self.state()
-        self.assertEqual((st["say"], st["lines"]), ([], []))
+        st = self.state()   # a round or a line that comes in meanwhile shows, as it should: only the old ones go
+        self.assertFalse({d["text"] for d in before["say"]} & {d["text"] for d in st["say"]})
+        self.assertFalse({f["text"] for f in before["lines"]} & {f["text"] for f in st["lines"]})
         self.assertIn("page cleared (", self.log())
 
     def test_language_endpoint_auth_allow_list_state_and_restart(self):

@@ -1691,7 +1691,8 @@ class State:
         self.look_msg = ""
         # CLEAR on the page: the cleared cards carry "cleared": True, the cleared transcript lines are in
         # lines_cleared (see reset). Kept on the Mac so a reload or another device does not bring them back,
-        # until a restart; the saved session and the notes still have everything.
+        # until a restart; the saved session and the notes still have everything. clears: how many so far.
+        self.clears = 0
         self.reset(None)
 
     def reset(self, meeting: dict | None) -> None:
@@ -1770,6 +1771,7 @@ class State:
         deleted: the saved session, the log and the notes keep every item. Returns how many cards left."""
         n = 0
         with self.lock:
+            self.clears += 1
             for items in (self.say, self.ask, self.corrections, self.data, self.look_items):
                 for d in items:
                     if not d.get("cleared"):
@@ -2919,6 +2921,7 @@ class AssistSession:
         self.seeded = False                  # has had its first message (goals + recent transcript)
         self.sent_upto = 0                   # last transcript line id it has seen
         self.goals_sent = None               # (objective, goal texts) as it last saw them
+        self.clears_sent = 0                 # E.clears as it last saw it (the "screen cleared" note goes once)
         self.turns = 0
         self.tokens = 0                      # context size at its last answer
         self.cost_total = 0.0                # US$ claude reported for this process so far (it is cumulative)
@@ -2970,6 +2973,7 @@ class AssistSession:
         self.proc, self.events, self.stderr, self.owner, self.started = p, q, err, owner, _mono()
         self.prompt, self.model = prompt, model
         self.seeded, self.sent_upto, self.goals_sent, self.turns, self.tokens = False, 0, None, 0, 0
+        self.clears_sent = 0
         self.cost_total = 0.0
         self.spawns += 1
 
@@ -3095,7 +3099,7 @@ class AssistSession:
         if snap.get("say_cards"):   # ids for "replaces": the AI never saw them in its own earlier answers
             parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n"
                          + "\n".join(f"- {j}" for j in snap["say_cards"]) + lang_line())
-        elif snap.get("say_cleared"):   # the ids of its earlier answers are off the page: none to replace
+        elif snap.get("clears", 0) != self.clears_sent:   # a Clear since its last turn: no id left to replace
             parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n(none: the user cleared the "
                          "screen)")
         new = recent([f for f in lines if f["id"] > self.sent_upto])
@@ -3170,6 +3174,7 @@ class AssistSession:
                     send = [fr for fr in (frames or []) if seed or fr["id"] > frames_seen]
                     content = image_content(msg, send) if send else msg
                     gsig, turn = snap["gsig"], self.turns + 1
+                    clears = snap.get("clears", 0)
                     # a process that has not answered yet may still be starting up: a little more time
                     extra = 4.0 if not self.seeded and _mono() - self.started < 15 else 0.0
                     extra += 3.0 if send else 0.0   # the pictures take longer to upload
@@ -3232,6 +3237,7 @@ class AssistSession:
                     if self.proc is not p:
                         return None
                     self.seeded, self.sent_upto, self.goals_sent = True, max(upto, self.sent_upto), gsig
+                    self.clears_sent = clears
                     self.turns = turn
                     u = res.get("usage") or {}
                     self.tokens = sum(int(u.get(k) or 0) for k in (
@@ -3303,7 +3309,7 @@ def assist_round(queued: float | None = None) -> None:
         ctx = meeting_context()
         goals_sent = [m["text"] for m in E.goals]   # the numbers in the answer refer to this list
         snap = {"lines": lines, "seen": seen, "shown": shown, "say_cards": say_cards, "ctx": ctx, "goals": goals_text(),
-                "say_cleared": any(d.get("cleared") for d in E.say[-15:]),
+                "clears": E.clears,
                 "gsig": (E.goal.strip(), goals_sent)}
         frames_seen = E.frames_seen
         sources = vision_sources()

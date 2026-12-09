@@ -826,6 +826,8 @@ function modelUI(m) {
   box.style.display = m && m.show ? "flex" : "none";
   if (!m) return;
   const names = m.models && m.models.length ? m.models : [m.current];
+  // one model only: nothing to switch to, so no buttons
+  for (const id of ["models", "modelslbl"]) document.getElementById(id).style.display = names.length > 1 ? "" : "none";
   modelButtons(document.getElementById("models"), names, m.current, n => n === m.current
     ? "The suggestions come from this model now" : `Start a new AI on ${n}, without the earlier conversation`);
   document.getElementById("silentmsg").textContent =
