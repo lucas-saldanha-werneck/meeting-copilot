@@ -240,7 +240,8 @@ class Logic(unittest.TestCase):
         e.corrections.append({"quote": "q", "problem": "p", "suggestion": "s", "ts": 1.0})
         e.data.append({"markdown": "a fact", "ts": 1.0})
         e.look_items.append({"kind": "answer", "text": "a look answer", "ts": 1.0})
-        e.lines.extend([{"id": 1, "who": "Others", "text": "hello"}, {"id": 2, "who": "You", "text": "hi"}])
+        e.lines.extend([{"id": 1, "who": "Others", "text": "hello", "start": 1.0},
+                        {"id": 2, "who": "You", "text": "hi", "start": 5.0}])
         e.warnings.append({"kind": "k", "text": "a warning", "ts": 1.0})
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(e.clear_screen(), 5)
@@ -253,19 +254,23 @@ class Logic(unittest.TestCase):
         self.assertEqual((len(full["ask"]), len(full["data"]), len(full["lines"])), (1, 1, 2))
         # what comes after the clear shows as usual
         copilot.apply_say(["Name an owner for the budget."], 2.0)
-        e.lines.append({"id": 3, "who": "Others", "text": "next"})
+        e.lines.append({"id": 3, "who": "Others", "text": "next", "start": 9.0})
         st = e.public()
         self.assertEqual([d["text"] for d in st["say"]], ["Name an owner for the budget."])
         self.assertEqual([f["text"] for f in st["lines"]], ["next"])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(e.clear_screen(), 1)                     # only the new card
         self.assertEqual(e.public()["say"], [])
-        # the same meeting read again (a pause): the lines up to the Clear stay off the page
+        # the meeting ends (the lines stay): the cleared ones stay off the page
+        e.meeting = None
+        self.assertEqual(e.public()["lines"], [])
+        # the same meeting read again (a pause; ids may differ): the lines spoken up to the Clear stay off
         e.reset({"id": 1, "title": "t", "start": 0})
-        e.lines.extend([{"id": 3, "who": "Others", "text": "next"}, {"id": 4, "who": "You", "text": "after"}])
+        e.lines.extend([{"id": 1, "who": "Others", "text": "next", "start": 9.0},
+                        {"id": 2, "who": "You", "text": "after", "start": 12.0}])
         self.assertEqual([f["text"] for f in e.public()["lines"]], ["after"])
         e.reset({"id": 2, "title": "t2", "start": 0})                 # a new meeting: its lines show
-        e.lines.append({"id": 1, "who": "Others", "text": "new meeting"})
+        e.lines.append({"id": 1, "who": "Others", "text": "new meeting", "start": 1.0})
         self.assertEqual([f["text"] for f in e.public()["lines"]], ["new meeting"])
         # a check model's correction that comes after the Clear shows; a plain "agree" does not bring it back
         a = {"kind": "answer", "text": "fast answer", "ts": 3.0, "check": "pending"}

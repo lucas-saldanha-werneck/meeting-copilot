@@ -1648,6 +1648,14 @@ def clock(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
 
 
+def _line_start(f: dict) -> float:
+    """A transcript line's start, in seconds from the meeting start (0 when it has none)."""
+    try:
+        return float(f.get("start") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class State:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -1689,15 +1697,18 @@ class State:
         self.look_items: list[dict] = []     # {kind, text, ts, q?}
         self.look_used: list[dict] = []      # {id, ts} of the frames in the last answer
         self.look_msg = ""
-        # CLEAR on the page: (meeting id, id of the last transcript line) when it was tapped: the lines up to
-        # it stay off the page, also when the same meeting is read again (a pause; line ids only grow); the
-        # cleared cards carry "cleared": True. Kept on the Mac so a reload or another device does not bring
-        # them back; the saved session and the notes still have everything.
+        # CLEAR on the page: (meeting id, start second of the latest transcript line) when it was tapped: the
+        # lines spoken up to then stay off the page, also after the meeting ended and when the same meeting is
+        # read again (a pause: the lines keep their start); the cleared cards carry "cleared": True. Kept on
+        # the Mac so a reload or another device does not bring them back; the saved session and the notes
+        # still have everything.
         self.lines_cleared: tuple | None = None
+        self.lines_for = None   # the meeting the lines belong to (set by reset; kept when the meeting ends)
         self.reset(None)
 
     def reset(self, meeting: dict | None) -> None:
         self.meeting = meeting            # {id, title, start}
+        self.lines_for = (meeting or {}).get("id")
         self.lines: list[dict] = []       # {id, who, start, end, text}, src "own" for the own transcription's
         self.last_id = 0
         self.muesli_last = 0              # the last Muesli line read (its id in Muesli's database)
@@ -1773,18 +1784,24 @@ class State:
                     if not d.get("cleared"):
                         d["cleared"] = True
                         n += 1
-            if self.lines and self.meeting is not None:
-                self.lines_cleared = (self.meeting["id"], self.lines[-1]["id"])
+            if self.lines:
+                self.lines_cleared = (self.lines_for, max(_line_start(f) for f in self.lines))
         print(f"{clock(now())} page cleared ({n} cards off the page; nothing deleted)", flush=True)
         return n
 
-    def shown_lines(self) -> list[dict]:
-        """The transcript lines after the last "Clear" (all of them in another meeting). Call with the lock
-        held."""
+    def shown_lines(self, n: int) -> list[dict]:
+        """The latest `n` transcript lines spoken after the last "Clear" (any line of another meeting). Call
+        with the lock held."""
         mark = self.lines_cleared
-        if mark is None or self.meeting is None or mark[0] != self.meeting["id"]:
-            return self.lines
-        return [f for f in self.lines if f["id"] > mark[1]]
+        if mark is None or mark[0] != self.lines_for:
+            return self.lines[-n:]
+        out: list[dict] = []
+        for f in reversed(self.lines[-200:]):   # lines come about in order: no need to go further back
+            if _line_start(f) > mark[1]:
+                out.append(f)
+                if len(out) >= n:
+                    break
+        return out[::-1]
 
     def public(self, full: bool = False) -> dict:
         """The page state. full=True: every item (for the saved session), not only the latest, cleared ones
@@ -1832,7 +1849,7 @@ class State:
                     "check_model": (S.ask_check_model or "check model").capitalize(),
                 },
                 "latency": latency_summary(self.rounds),
-                "lines": list(self.lines) if full else self.shown_lines()[-8:],
+                "lines": list(self.lines) if full else self.shown_lines(8),
                 "errors": STARTUP_ERRORS + last(self.errors, 3),
                 "ai_rounds": self.rounds[-5:],
                 "remote": REMOTE.public(),
@@ -3283,8 +3300,9 @@ def assist_round(queued: float | None = None) -> None:
         lines = list(E.lines)
         seen = E.assist_seen
         say_ids()
-        say_cards = [f"[{d['id']}] {d['text']}" for d in E.say[-15:]]
-        shown = say_cards + [d["text"] for d in E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
+        # a card taken off the page by Clear is not offered for "replaces", but it still keeps a repeat out
+        say_cards = [f"[{d['id']}] {d['text']}" for d in [d for d in E.say if not d.get("cleared")][-15:]]
+        shown = say_cards + [d["text"] for d in E.say[-15:] if d.get("cleared")] + [d["text"] for d in E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
         ctx = meeting_context()
         goals_sent = [m["text"] for m in E.goals]   # the numbers in the answer refer to this list
         snap = {"lines": lines, "seen": seen, "shown": shown, "say_cards": say_cards, "ctx": ctx, "goals": goals_text(),

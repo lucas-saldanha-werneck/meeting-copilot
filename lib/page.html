@@ -841,7 +841,11 @@ async function switchModel(to) {
   if (modelBusy || !m.current || to === m.current) return;
   modelBusy = true; modelUI(m);
   let r = null, d = {};
-  try { r = await post("/model", { from: m.current, to }); d = await r.json(); } catch {}
+  try {
+    r = await post("/model", { from: m.current, to });
+    if (r.status === 401) { location.reload(); return; }   // logged out: the login page asks for a code
+    d = await r.json();
+  } catch {}
   modelBusy = false;
   if (r && r.ok) {
     m.current = d.model; m.show = false;   // pressed at once, before the next /state
@@ -867,7 +871,11 @@ document.getElementById("clear").onclick = async () => {
   const b = document.getElementById("clear");
   b.disabled = true;
   let ok = false;
-  try { ok = (await post("/clear", {})).ok; } catch {}
+  try {
+    const r = await post("/clear", {});
+    if (r.status === 401) { location.reload(); return; }   // logged out: the login page asks for a code
+    ok = r.ok;
+  } catch {}
   if (!ok) barNote("Clear did not work, try again", true);
   await refresh();
   clearBusy = false;
