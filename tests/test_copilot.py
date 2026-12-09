@@ -8739,6 +8739,15 @@ class MeetingDoc(unittest.TestCase):
                 copilot.prep_loop()
         self.assertIn("42%", copilot.DOC.get()[1])
 
+    def test_crossed_picks_heal_on_the_next_check(self):
+        a, b = os.path.join(self.prep, "globex-interview.md"), os.path.join(self.prep, "notes.txt")
+        copilot.set_doc(b)              # E.doc is b ...
+        copilot.DOC.load(a)             # ... but a late pick of a was read last
+        with unittest.mock.patch.object(copilot.PREP_WAKE, "wait", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                copilot.prep_loop()
+        self.assertEqual(copilot.DOC.get()[0], b)
+
     def test_periodic_read_never_undoes_a_pick(self):
         d = copilot.DocText()
         d.load(os.path.join(self.prep, "globex-interview.md"))

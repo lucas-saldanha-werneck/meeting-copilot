@@ -5929,7 +5929,9 @@ def list_docs(folder: str) -> list[dict]:
                 st = os.stat(full)
             except OSError:
                 continue
-            if st.st_size <= DOC_MAX_BYTES and _inside(os.path.realpath(full), base):
+            rel_name = os.path.relpath(full, base)
+            # what doc_path accepts, and under the same name (a link to a hidden or other file is left out)
+            if st.st_size <= DOC_MAX_BYTES and doc_path(base, rel_name) == full:
                 found.append({"path": os.path.relpath(full, base).replace(os.sep, "/"), "mtime": st.st_mtime})
         if looked > DOC_WALK_MAX:
             break
@@ -6004,6 +6006,8 @@ class DocText:
         with self.lock:
             if path != self.want:
                 return False
+            if err and path == self.path and self.text:
+                text, sig = self.text, self.sig   # a moment without the file (a cloud sync): keep the last text
             changed = (self.path, self.sig, self.text, self.err) != (path, sig, text, err)
             self.path, self.sig, self.text, self.err = path, sig, text, err
         if changed and err:
@@ -6214,7 +6218,9 @@ def auto_doc() -> None:
         return
     if meeting and d and d.get("path") and not d.get("recheck") and d.get("meeting") == meeting.get("id"):
         return   # picked for this meeting: kept to its end (it may run past its calendar time)
-    titles = calendar_titles(CAL.events, now(), S.calendar_soon_s, live=bool(meeting)) if S.calendar_cmd else []
+    # a meeting that just started (recheck) may be early for its event: the events about to start count too
+    live = bool(meeting) and not (d and d.get("recheck"))
+    titles = calendar_titles(CAL.events, now(), S.calendar_soon_s, live=live) if S.calendar_cmd else []
     if meeting and meeting.get("title"):
         titles.append(str(meeting["title"]))
     got = doc_match(titles, list_docs(S.prep_dir)) if titles else None
@@ -6247,8 +6253,11 @@ def prep_loop() -> None:
         try:
             with E.lock:
                 path = (E.doc or {}).get("path") or ""
-            # the first pass reads the doc load_context gave back as a pick of its own
-            if DOC.load(path, pick=first):
+            # the first pass reads the doc load_context gave back as a pick of its own; a doc other than the one
+            # last read as a pick (two picks crossed on their way) is read again as one, so the two always agree
+            with DOC.lock:
+                differs = DOC.want != path
+            if DOC.load(path, pick=first or differs):
                 CHANGES.bump()
             first = False
             missing = bool(S.prep_dir) and not os.path.isdir(S.prep_dir)
