@@ -1673,14 +1673,12 @@ def data_prompt(remote: bool = False) -> str:
 
 
 def tool_dirs(remote: bool = False) -> list[Path]:
-    """The folders the AI with tools may read: the meeting doc's folder (only when it runs here: the doc is not
-    on the server yet), the priority folders, then the search folders."""
+    """The folders the AI with tools may read: the priority folders, then the search folders. Not the meeting
+    doc's folder (the prep folder can be any folder): the doc reaches it in the message and the text search."""
     if not S.search_dirs:
         return []
-    path = DOC.get()[0]
-    doc = [Path(path).parent] if path and not remote else []
     out: list[Path] = []
-    for d in doc + list(S.priority_dirs) + list(S.search_dirs):
+    for d in list(S.priority_dirs) + list(S.search_dirs):
         if d not in out:
             out.append(d)
     return out
@@ -1695,13 +1693,10 @@ def data_sources_text(remote: bool = False) -> str:
     if remote:
         dirs = [p for p in (remote_dir(d, S.remote_paths) for d in tool_dirs(remote=True)) if p]
         tools = tools if S.remote_mcp_config else []
-    doc = DOC.get()[0] if S.search_dirs and not remote else ""
     first = [p for p in (remote_dir(d, S.remote_paths) if remote else str(d) for d in S.priority_dirs) if p] \
         if S.search_dirs else []
-    if doc:
-        lines.append(f"- read the meeting doc first: {doc};")
     if first:
-        lines.append("- then look in past meetings: " + ", ".join(first) + ";")
+        lines.append("- look first in past meetings: " + ", ".join(first) + ";")
     if dirs:
         lines.append("- search the user's notes in these folders (use Grep and Glob before Read, with one of these "
                      "folders as the path; files outside them are refused): " + ", ".join(dirs) + ";")
@@ -2767,13 +2762,13 @@ def goals_text() -> str:
     return "\n".join(lines)
 
 
-def meeting_context() -> str:
+def meeting_context(doc: tuple | None = None) -> str:
     lines = [now_line()]
     if E.meeting:
         lines.append(f"Meeting: {E.meeting['title']}")
     g = goals_text()
-    doc = doc_block()
-    return "\n".join(lines + ([g] if g else []) + (["", doc] if doc else []))
+    block = doc_block(doc)
+    return "\n".join(lines + ([g] if g else []) + (["", block] if block else []))
 
 
 def similar(a: str, b: str) -> bool:
@@ -3396,11 +3391,12 @@ def assist_round(queued: float | None = None) -> None:
         # a card taken off the page by Clear is not offered for "replaces", but it still keeps a repeat out
         say_cards = [f"[{d['id']}] {d['text']}" for d in [d for d in E.say if not d.get("cleared")][-15:]]
         shown = say_cards + [d["text"] for d in E.say[-15:] if d.get("cleared")] + [d["text"] for d in E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
-        ctx = meeting_context()
+        dsnap = DOC.get()   # one read for the text and its signature (the doc may be read again meanwhile)
+        ctx = meeting_context(dsnap)
         goals_sent = [m["text"] for m in E.goals]   # the numbers in the answer refer to this list
         snap = {"lines": lines, "seen": seen, "shown": shown, "say_cards": say_cards, "ctx": ctx, "goals": goals_text(),
                 "clears": E.clears,
-                "gsig": (E.goal.strip(), goals_sent, doc_sig()), "doc": doc_block()}
+                "gsig": (E.goal.strip(), goals_sent, doc_sig(dsnap)), "doc": doc_block(dsnap)}
         frames_seen = E.frames_seen
         sources = vision_sources()
         meeting_start = parse_iso((E.meeting or {}).get("start"))
@@ -5931,6 +5927,14 @@ def doc_path(folder: str, rel) -> str | None:
     full = os.path.realpath(os.path.join(base, rel))
     if full == base or not _inside(full, base) or not os.path.isfile(full):
         return None
+    parts = os.path.relpath(full, base).split(os.sep)   # the list's own rules: no hidden, README, deep or big file
+    if any(x.startswith(".") for x in parts) or parts[-1].lower() in DOC_SKIP or len(parts) > DOC_DEPTH + 1:
+        return None
+    try:
+        if os.path.getsize(full) > DOC_MAX_BYTES:
+            return None
+    except OSError:
+        return None
     return full
 
 
@@ -5984,10 +5988,10 @@ class DocText:
 DOC = DocText()
 
 
-def doc_block() -> str:
+def doc_block(snap: tuple | None = None) -> str:
     """The meeting doc for the prompts ("" = none): its first DOC_INLINE_CHARS, with the order to use its
-    prepared answers first."""
-    path, text, _, _ = DOC.get()
+    prepared answers first. snap: a DOC.get() taken by the caller (the same one as its doc_sig)."""
+    path, text, _, _ = snap or DOC.get()
     if not text:
         return ""
     cut = len(text) > DOC_INLINE_CHARS
@@ -5998,8 +6002,8 @@ def doc_block() -> str:
             "\"say\" on it first, with its words and numbers, before anything else.")
 
 
-def doc_sig() -> tuple:
-    path, _, sig, _ = DOC.get()
+def doc_sig(snap: tuple | None = None) -> tuple:
+    path, _, sig, _ = snap or DOC.get()
     return (path, sig)
 
 
@@ -6023,6 +6027,8 @@ def set_doc(path: str | None, auto: bool = False, why: str = "") -> None:
     """Picks the meeting doc (path: full; "" = none on purpose; None = back to automatic), saves it with the
     context and reads it at once."""
     with E.lock:
+        if auto and E.doc and not E.doc.get("auto"):
+            return   # picked by hand while the automatic pick was looking: the hand wins
         mid = (E.meeting or {}).get("id")
         E.doc = None if path is None else {"path": path, "auto": auto, "meeting": mid, "why": why}
         save_context()
@@ -6066,11 +6072,14 @@ def doc_match(titles: list[str], docs: list[dict]) -> tuple[str, str] | None:
     for ws in names:
         for w in ws:
             df[w] = df.get(w, 0) + 1
+    n = len(docs)
+    # a word every doc name has tells no doc apart (with one doc, each shared word counts 1)
+    weight = {w: (math.log(n / k) if n > 1 else 1.0) for w, k in df.items()}
     best, best_score = None, 0.0
     for t in titles:
         tw = name_words(t)
         for d, ws in zip(docs, names):
-            score = sum(math.log(1 + len(docs) / df[w]) for w in tw & ws)
+            score = sum(weight[w] for w in tw & ws)
             if score > best_score + 1e-9:
                 best, best_score = (d["path"], t), score
     return best
@@ -6081,10 +6090,16 @@ def parse_calendar(out: bytes | str) -> list[dict]:
     [{title, start, end}] with epoch seconds; all-day and cancelled events left out. Text before the JSON (a
     tool's own notice) is skipped."""
     text = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
-    starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
-    if not starts:
+    data, dec = None, json.JSONDecoder()
+    for m in re.finditer(r"[{\[]", text):    # a notice may have brackets of its own ("[info] ...")
+        try:
+            data = dec.raw_decode(text[m.start():])[0]
+        except ValueError:
+            continue
+        if isinstance(data, (dict, list)):
+            break
+    if not isinstance(data, (dict, list)):
         raise ValueError("no JSON in the output")
-    data = json.JSONDecoder().raw_decode(text[min(starts):])[0]
     if isinstance(data, dict) and isinstance(data.get("error"), dict):
         raise ValueError(str(data["error"].get("message") or "error")[:200])
     items = data.get("items") if isinstance(data, dict) else data
@@ -6105,10 +6120,14 @@ def parse_calendar(out: bytes | str) -> list[dict]:
     return events
 
 
-def calendar_titles(events: list[dict], t: float, soon_s: float) -> list[str]:
-    """The titles of the events happening at t or starting within soon_s, the nearest start first."""
-    now_ev = [e for e in events if e["start"] - soon_s <= t < e["end"]]
-    return [e["title"] for e in sorted(now_ev, key=lambda e: abs(e["start"] - t))]
+def calendar_titles(events: list[dict], t: float, soon_s: float, live: bool = False) -> list[str]:
+    """The titles of the events happening at t or starting within soon_s, the nearest start first. live (a
+    meeting is on): only the events happening now while there are some, so the next meeting's doc does not
+    replace this one's in its last minutes."""
+    now_ev = [e for e in events if e["start"] <= t < e["end"]]
+    soon = [e for e in events if e["start"] - soon_s <= t < e["start"]]
+    pick = now_ev if live and now_ev else now_ev + soon
+    return [e["title"] for e in sorted(pick, key=lambda e: abs(e["start"] - t))]
 
 
 class Calendar:
@@ -6155,15 +6174,29 @@ def auto_doc() -> None:
         d, meeting = E.doc, E.meeting
     if d and not d.get("auto"):
         return
-    titles = calendar_titles(CAL.events, now(), S.calendar_soon_s) if S.calendar_cmd else []
+    titles = calendar_titles(CAL.events, now(), S.calendar_soon_s, live=bool(meeting)) if S.calendar_cmd else []
     if meeting and meeting.get("title"):
         titles.append(str(meeting["title"]))
-    if not titles:
-        return
-    got = doc_match(titles, list_docs(S.prep_dir))
+    got = doc_match(titles, list_docs(S.prep_dir)) if titles else None
     full = doc_path(S.prep_dir, got[0]) if got else None
     if full and (not d or d.get("path") != full):
         set_doc(full, auto=True, why=f"matches \"{got[1]}\"")
+    elif d and d.get("recheck"):
+        if full:
+            with E.lock:
+                if E.doc is d:
+                    d.pop("recheck", None)
+                    d["meeting"] = (meeting or {}).get("id")
+        else:
+            with E.lock:
+                drop = E.doc is d
+                if drop:
+                    E.doc = None
+                    save_context()
+            if drop:
+                print(f"{clock(now())} meeting doc: none (nothing matches the new meeting)", flush=True)
+                DOC.load("")
+                CHANGES.bump()
 
 
 def prep_loop() -> None:
@@ -7676,13 +7709,16 @@ def loop(db: Path) -> None:
                         E.goal, E.goals = goal, goals  # keep what you typed before the meeting started
                         # the doc: one picked by hand before this meeting (or for it) stays; one picked by
                         # itself, or "none", or one picked during another meeting gives way to a new pick
-                        d = E.doc
-                        if d and (d.get("auto") or not d.get("path")
-                                  or d.get("meeting") not in (None, live["id"])) and not same:
-                            E.doc = None
-                            doc_reset = True
-                        else:
-                            doc_reset = False
+                        # (an automatic one stays until the pick looks again, at once: kept when it still
+                        # matches, dropped when nothing matches the new meeting)
+                        d, doc_reset = E.doc, False
+                        if d and not same:
+                            if d.get("auto"):
+                                d["recheck"] = True
+                            elif not d.get("path") or d.get("meeting") not in (None, live["id"]):
+                                E.doc, doc_reset = None, True
+                            else:
+                                d["meeting"] = live["id"]   # picked before it started: for this meeting only
                         if E.ai_for == "next":   # a click before the meeting counts for it, if recent
                             E.ai_for = live["id"] if E.ai_armed() else None
                         E.status = "live"

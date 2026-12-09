@@ -551,7 +551,8 @@ listed: save the doc as Markdown.
   "Say this" is built on it first, with its words and numbers. This order travels with the doc, so it also
   works with your own prompt file.
 - **The fact search looks there first.** A line of the doc scores 3 times more than a line of your notes, so
-  a longer doc (past 12000 characters) is still found whole. The doc is searched on this Mac, also with the
+  a longer doc (past 12000 characters) is still found whole. The AI with tools never gets the prep folder
+  itself (it can be any folder): only the doc's text, in its message. The doc is searched on this Mac, also with the
   remote search, so a doc saved a minute ago counts (the server's copy can be 10 minutes old).
 - **Past meetings next.** `MEETING_COPILOT_PRIORITY_DIRS` names folders the fact search looks in before the
   rest, for example your saved sessions (`MEETING_COPILOT_SESSIONS_DIR`) and meeting notes: their lines score
@@ -562,7 +563,8 @@ listed: save the doc as Markdown.
   `MEETING_COPILOT_CALENDAR_SOON_MIN` minutes), pick the doc whose file name shares the most words with the
   title (words every doc has, and "meeting", "interview", "call", count for nothing). Name the doc after the
   company or the person, e.g. `acme-interview.md` for "Ana and Lucas - ACME interview". Below the list the page
-  says which doc is in use and why. A pick by hand (a doc, or **None**) wins for that meeting; a new meeting
+  says which doc is in use and why. While a meeting is on, only the events happening now count, so the next
+  meeting's doc does not take over in this one's last minutes. A pick by hand (a doc, or **None**) wins for that meeting; a new meeting
   picks again, unless you picked the doc before it started.
 - **The calendar command** prints the events as JSON: Google Calendar's events list (`{"items": [...]}`) or a
   list of events with `summary`, `start.dateTime` and `end.dateTime`. With the
@@ -904,7 +906,7 @@ With neither search folders nor MCP, the "Relevant facts" panel says fact search
 - The meeting doc you pick (or that the calendar picks) goes to Claude with the transcript, every round on a one-shot call, once (and when it changes) on the kept-open process. With `MEETING_COPILOT_CALENDAR_CMD`, the copilot runs that command on this Mac; event titles stay on the Mac.
 - With `MEETING_COPILOT_REMOTE`, that same AI input goes over ssh to the machine you name, and the fact search reads that machine's copy of your search folders (see [Run the AI on a server](#run-the-ai-on-a-server)).
 - Sessions (full transcript plus suggestions) are saved as JSON files readable only by your user. A meeting saved again (the copilot restarted, or the meeting stopped and recorded again) gets a new file with `-2`, `-3`, and so on, so nothing earlier is overwritten.
-- The fact search may read files only inside the search folders: Read, Grep and Glob are allowed with a path rule for each folder, so a request in the meeting to open any other file is refused. The AI runs in an empty folder of its own and loads no Claude Code settings files, so no hook planted in a search folder runs with it.
+- The fact search may read files only inside the search folders (and the priority folders): Read, Grep and Glob are allowed with a path rule for each folder, so a request in the meeting to open any other file is refused. The AI runs in an empty folder of its own and loads no Claude Code settings files, so no hook planted in a search folder runs with it.
 - The page answers only on 127.0.0.1 / localhost (plus any `MEETING_COPILOT_EXTRA_HOSTS`, and, with `MEETING_COPILOT_LAN=1`, private addresses on the home network, where POSTs must come from the page's own `http://<host>` origin), checks the `Host` header against DNS rebinding, and accepts POSTs only from its own origin. Every request (the page, `/state` and each POST) needs a login: the cookie of a browser that typed a pairing code, the token cookie (set by the launcher's one-time link or a `?token=` URL), or the token as an `Authorization: Bearer` header; anything else gets `401` (a browser gets the login page). The code is never shown to a browser that is not logged in: only the Mac's screen (the notification of **Request a code**), `meeting-copilot status`/`code` and a logged-in page show it. This Mac's own LAN address is logged in with no code (see "Logging in"), never through the tunnel or the local listener. The login POST passes the same `Host` and origin checks as every POST, and the code is compared in constant time. The token file and `devices.json` are readable only by your user, so other users' programs and web pages cannot read the meeting; a program running as you can still read the files.
 
 ## Uninstall

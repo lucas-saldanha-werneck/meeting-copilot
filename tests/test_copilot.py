@@ -8576,7 +8576,8 @@ class MeetingDoc(unittest.TestCase):
         outside = os.path.join(self.t, "secret.md")
         with open(outside, "w") as f:
             f.write("s")
-        for bad in ("../secret.md", outside, "triage.html", "", None, "missing.md", "acme-corp"):
+        for bad in ("../secret.md", outside, "triage.html", "", None, "missing.md", "acme-corp", ".hidden/x.md",
+                    "README.md"):
             self.assertIsNone(copilot.doc_path(self.prep, bad), bad)
 
     def test_name_match_picks_the_doc(self):
@@ -8586,6 +8587,10 @@ class MeetingDoc(unittest.TestCase):
         self.assertEqual(copilot.doc_match(["Dentist", "\U0001F441 ACME Corp call"], docs)[0], "acme-corp/acme-topics.md")
         self.assertIsNone(copilot.doc_match(["Swimming"], docs))
         self.assertIsNone(copilot.doc_match(["Interview"], docs))   # a word every meeting has names none
+        two = [{"path": "2026-acme.md"}, {"path": "2026-beta.md"}]
+        self.assertIsNone(copilot.doc_match(["2026 budget review"], two))   # in every doc name: names none
+        self.assertEqual(copilot.doc_match(["Beta 2026"], two)[0], "2026-beta.md")
+        self.assertEqual(copilot.doc_match(["Beta call"], [{"path": "beta.md"}])[0], "beta.md")   # one doc
 
     def test_calendar_output_and_the_event_now(self):
         out = (b"Using keyring backend: file\n" + json.dumps({"items": [
@@ -8600,6 +8605,12 @@ class MeetingDoc(unittest.TestCase):
         self.assertEqual(copilot.calendar_titles(ev, start - 600, 900), ["Globex interview"])   # in 10 min
         self.assertEqual(copilot.calendar_titles(ev, start - 1800, 900), [])                    # in 30 min
         self.assertEqual(copilot.calendar_titles(ev, start + 3600, 900), [])                    # over
+        nxt = {"title": "Next one", "start": ev[0]["end"], "end": ev[0]["end"] + 3600}
+        t = ev[0]["end"] - 300
+        self.assertEqual(copilot.calendar_titles(ev + [nxt], t, 900), ["Next one", "Globex interview"])
+        self.assertEqual(copilot.calendar_titles(ev + [nxt], t, 900, live=True), ["Globex interview"])
+        self.assertEqual(copilot.parse_calendar(b"[info] profile default\n" + out[out.index(b"{"):])[0]["title"],
+                         "Globex interview")
         with self.assertRaises(ValueError):
             copilot.parse_calendar(b'{"error": {"code": 403, "message": "insufficient scopes"}}')
         with self.assertRaises(ValueError):
@@ -8622,6 +8633,21 @@ class MeetingDoc(unittest.TestCase):
         copilot.set_doc(None)                       # back to automatic
         copilot.auto_doc()
         self.assertTrue(copilot.E.doc["auto"])
+        # a hand pick made while the automatic pick was looking wins
+        copilot.set_doc(os.path.join(self.prep, "globex-interview.md"))
+        copilot.set_doc(os.path.join(self.prep, "notes.txt"), auto=True)
+        self.assertEqual(os.path.basename(copilot.E.doc["path"]), "globex-interview.md")
+        # an automatic doc marked for a new meeting: kept while it matches, dropped when nothing matches
+        copilot.set_doc(None)
+        copilot.auto_doc()
+        copilot.E.doc["recheck"] = True
+        copilot.auto_doc()
+        self.assertNotIn("recheck", copilot.E.doc)
+        copilot.E.doc["recheck"] = True
+        copilot.CAL.events = []
+        copilot.auto_doc()
+        self.assertIsNone(copilot.E.doc)
+        self.assertEqual(copilot.DOC.get()[0], "")
 
     def test_doc_goes_into_the_prompt_whole_or_its_start(self):
         copilot.set_doc(os.path.join(self.prep, "globex-interview.md"))
@@ -8682,6 +8708,14 @@ class MeetingDoc(unittest.TestCase):
         self.assertEqual(local, ())
         out = copilot.fact_search(["zorblax", "budget"], dirs, [], 5, rg=None, boosts=boosts, local=local)
         self.assertEqual(out[0]["text"], "Zorblax budget was 12 thousand.")
+
+    def test_tools_never_get_the_prep_folder(self):
+        notes = os.path.join(self.t, "notes")
+        os.makedirs(notes)
+        copilot.S = copilot.Settings({"MEETING_COPILOT_SEARCH_DIRS": notes, "MEETING_COPILOT_PREP_DIR": self.prep})
+        copilot.set_doc(os.path.join(self.prep, "globex-interview.md"))
+        self.assertEqual([str(d) for d in copilot.tool_dirs()], [notes])
+        self.assertNotIn(self.prep, copilot.data_sources_text())
 
     def test_rank_boost(self):
         f = copilot.factrank
