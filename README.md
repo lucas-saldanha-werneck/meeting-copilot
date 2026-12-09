@@ -11,7 +11,7 @@ A live meeting copilot for macOS. While a meeting is recording in the [Muesli](h
   voices told apart by sound, they say nothing.
 - **Model buttons and Clear**, in a bar under the header: one button per model in `MEETING_COPILOT_MODELS`
   (Sonnet · Opus · Haiku by default), the one the suggestions come from now pressed; a tap starts a fresh AI
-  on that model straight away (see `MEETING_COPILOT_MODELS`). **Clear** takes the cards (Say this, Ask this,
+  on that model straight away (see `MEETING_COPILOT_MODELS`). **Clear** (after a confirmation) takes the cards (Say this, Ask this,
   Corrections, Relevant facts, Look answers) and the transcript lines off the page, on every device, also
   after a reload (the transcript lines come back if the copilot restarts or Muesli pauses and resumes the meeting); what comes later shows as usual (a card the AI already made is not made again after a
   Clear, as before it). Nothing is deleted: the saved session, the log and the
