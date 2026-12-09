@@ -8246,6 +8246,7 @@ class Page(BaseHTTPRequestHandler):
                 return self._json(409, {"error": "the model changed meanwhile", "model": S.model})
             threading.Thread(target=SESSION.relanguage, args=(f"AI model switched on the page: {seen} -> {new}",),
                              daemon=True).start()
+            CHANGES.bump()   # the other open pages show the new model at once
             return self._json(200, {"ok": True, "model": new, "next": next_model()})
         if path == "/clear":
             # {}: "Clear" on the page: the cards and lines shown now leave the page on every device (nothing
