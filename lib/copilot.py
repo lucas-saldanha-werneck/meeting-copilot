@@ -56,7 +56,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.36.1"
+__version__ = "0.36.2"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -8248,6 +8248,15 @@ class Page(BaseHTTPRequestHandler):
                              daemon=True).start()
             CHANGES.bump()   # the other open pages show the new model at once
             return self._json(200, {"ok": True, "model": new, "next": next_model()})
+        if path == "/wake":
+            # {"event", "detail", "device", "api"}: a step of the page's screen wake (held, refused, released,
+            # page hidden/visible), written to the log so a screen that went dark can be traced
+            def short(v, n=120):
+                return " ".join(str(v or "").split())[:n]
+            print(f"{clock(now())} screen wake ({short(body.get('device'), 40)}, api={'yes' if body.get('api') else 'no'}): "
+                  f"{short(body.get('event'), 60)}" + (f" ({short(body.get('detail'))})" if body.get("detail") else ""),
+                  flush=True)
+            return self._json(200, {"ok": True})
         if path == "/clear":
             # {}: "Clear" on the page: the cards and lines shown now leave the page on every device (nothing
             # is deleted: the saved session, the log and the notes keep them)

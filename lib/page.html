@@ -227,7 +227,7 @@ async function refresh(wait) {
   if (e.version && pageVersion && e.version !== pageVersion && !cam.stream && !mic.stream && !own.stream) { location.reload(); return; }
   pageVersion = pageVersion || e.version;
   last = e;
-  screenWake(!!e.live);
+  screenWake(true);   // the page keeps the screen on while it is open, meeting or not
   const ai = document.getElementById("ai");
   ai.style.display = e.confirm_ai ? "inline-block" : "none";
   ai.className = e.ai_on || e.ai_next ? "" : "ask";
@@ -599,9 +599,15 @@ camEl("camfile").onchange = async ev => {
 // ask again when it is visible again. A refusal (Safari wants a touch) arms sw.tap: until then only a touch
 // or the page coming back asks again (not every poll). `user` marks those two calls.
 const sw = { lock: null, want: false, busy: false, tap: false, at: 0, fails: 0 };
+// every step of the screen wake goes to the Mac's log, so a screen that went dark can be traced to its cause
+const wakeDevice = (navigator.maxTouchPoints > 1 ? "touch " : "") +
+  (matchMedia("(display-mode: standalone)").matches ? "home-screen app" : "browser tab");
+function wakeLog(event, detail) {
+  post("/wake", { event, detail: String(detail || ""), device: wakeDevice, api: !!navigator.wakeLock }, true).catch(() => {});
+}
 async function screenWake(want, user) {
   if (want !== undefined) sw.want = want;
-  if (!navigator.wakeLock) return;
+  if (!navigator.wakeLock) { if (want && !sw.noapi) { sw.noapi = true; wakeLog("no wake lock in this browser"); } return; }
   if (!sw.want) { const l = sw.lock; sw.lock = null; if (l) try { await l.release(); } catch {} return; }
   if ((sw.lock && !sw.lock.released) || sw.busy || document.hidden) return;
   if (sw.tap && !user) return;
@@ -609,10 +615,12 @@ async function screenWake(want, user) {
   try {
     const l = await navigator.wakeLock.request("screen");
     sw.tap = false;
+    wakeLog("screen held");
     if (sw.want) {
       sw.lock = l;
       l.addEventListener("release", () => {
         if (sw.lock !== l) return;
+        wakeLog("released by the browser", document.hidden ? "page hidden" : "page visible");
         sw.lock = null;
         if (!document.hidden && Date.now() - sw.at >= 1000) screenWake();   // dropped at once: wait for the next poll
       });
@@ -620,11 +628,12 @@ async function screenWake(want, user) {
     else l.release().catch(() => {});
   } catch (ex) {
     console.log("screen wake lock refused: " + (ex && ex.name || "error"));
+    wakeLog("refused", (ex && ex.name || "error") + (ex && ex.message ? ": " + ex.message : ""));
     if (ex && ex.name === "NotAllowedError") sw.tap = true;
   }
   sw.busy = false;
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) screenWake(undefined, true); });
+document.addEventListener("visibilitychange", () => { wakeLog(document.hidden ? "page hidden" : "page visible"); if (!document.hidden) screenWake(undefined, true); });
 document.addEventListener("pointerdown", () => { if (sw.tap) screenWake(undefined, true); });
 // leaving the page (or the phone locking) turns the camera off, on the Mac too (keepalive: the request
 // still goes out while the page is being frozen or closed)
