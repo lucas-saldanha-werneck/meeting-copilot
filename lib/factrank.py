@@ -187,10 +187,22 @@ def idf(counts: list[int], total: int, weights: list[float] | None = None) -> li
     return [w[i] * math.log(1 + total / (1 + c)) for i, c in enumerate(counts)]
 
 
+def under(path: str, root: str) -> bool:
+    """path is root itself or inside it (either separator)."""
+    root = root.rstrip("/\\")
+    return path == root or path.startswith(root + "/") or path.startswith(root + "\\")
+
+
+def boost(path: str, boosts: list | None) -> float:
+    """The largest factor of the boosted folders or files (boosts: [[root, factor]]) that path is in; 1 for none."""
+    return max((float(f) for r, f in boosts or [] if under(path, str(r))), default=1.0)
+
+
 def rank(cands: list[dict], counts: list[int], total: int, weights: list[float] | None, n: int,
-         roots: list[str]) -> list[dict]:
+         roots: list[str], boosts: list | None = None) -> list[dict]:
     """The n best candidates, best first, each with its score: the rarity of each word in the line, plus
-    PATH_WEIGHT times that for a word only in its file's path (a WhatsApp export named after the company);
+    PATH_WEIGHT times that for a word only in its file's path (a WhatsApp export named after the company),
+    times the boost of its folder (boosts: [[root, factor]], the meeting doc and the priority folders);
     near-identical lines count once; on a tie, the earlier search folder (roots) first."""
     f = idf(counts, total, weights)
     scored = []
@@ -199,6 +211,8 @@ def rank(cands: list[dict], counts: list[int], total: int, weights: list[float] 
         score = sum(f[i] for i in ids) + PATH_WEIGHT * sum(f[i] for i in c["pids"] if i not in ids)
         if not ids or score <= 0:
             continue
+        if boosts:
+            score *= boost(c["path"], boosts)
         r = next((k for k, root in enumerate(roots) if c["path"].startswith(root)), len(roots))
         scored.append((-score, r, c["path"], c["line"], c))
     scored.sort(key=lambda x: x[:4])
@@ -322,7 +336,8 @@ def remote_search(req: dict) -> dict:
     and the best n * POOL lines, each with the line above and below read from its file (ripgrep's --context
     for every line found doubled its output and its time). req: terms, dirs, skip, n, weights, timeout
     (seconds ripgrep may take), rg (its command, default rg on the PATH), exclude (files the Mac searches
-    itself this round, its recent files: left out of the lines and the counts, so none counts twice).
+    itself this round, its recent files: left out of the lines and the counts, so none counts twice), boosts
+    ([[folder, factor]]: lines there score that many times more, see rank()).
     ripgrep's exit 2 with nothing printed is no line found plus a warning (a search folder missing there),
     so one missing folder does not turn the remote search off.
     req["semantic"] ({socket, q, timeout}, MEETING_COPILOT_SEMANTIC): the hybrid search, see fuse(); the
@@ -343,7 +358,8 @@ def remote_search(req: dict) -> dict:
     cands, counts = describe(hits, terms, dirs)
     want = int(req.get("n") or 10) * POOL
     sem_req = req.get("semantic")
-    best = rank(cands, counts, len(hits), req.get("weights"), max(want, SEM_K) if sem_req else want, dirs)
+    best = rank(cands, counts, len(hits), req.get("weights"), max(want, SEM_K) if sem_req else want, dirs,
+                req.get("boosts"))
     add_contexts(best)
     for c in best:
         c.pop("score")

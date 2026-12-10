@@ -5,13 +5,18 @@ A live meeting copilot for macOS. While a meeting is recording in the [Muesli](h
 - **Say this / Ask this**: up to two short sentences or questions you could use right now. The ⤢ button on "Say this" makes it wide, above the other blocks, with bigger text (each browser remembers it). One card per subject: when the AI has a better way to say what a card already covers, the new text replaces that card (it moves to the top) instead of adding a second one.
 - **Corrections**: something said that looks wrong, contradicts an earlier statement, has an inconsistent number, or is a commitment with no owner or deadline.
 - **Goals**: you type the meeting's goals; they get checked off as the conversation covers them.
+- **Meeting doc** (optional): a Markdown file you prepared for the meeting (stories, numbers, answers to
+  likely questions), picked from a folder on the page or by itself from your calendar. The AI reads it every
+  round, uses its prepared answers first in "Say this", and the fact search looks in it first (see
+  [Meeting doc](#meeting-doc)).
 - **Relevant facts** (optional): looked up in folders of notes you choose and/or MCP tools you allow.
 - **Warnings** (no AI): long monologue, talking most of the last 5 minutes, few questions, speaking too fast. The
   first three only when someone else was heard: with one microphone for the whole room (every line "You") or
   voices told apart by sound, they say nothing.
-- **Model buttons and Clear**, in a bar under the header: one button per model in `MEETING_COPILOT_MODELS`
-  (Sonnet · Opus · Haiku by default), the one the suggestions come from now pressed; a tap starts a fresh AI
-  on that model straight away (see `MEETING_COPILOT_MODELS`). **Clear** (after a confirmation) takes the cards (Say this, Ask this,
+- **Model buttons** in the page's ⚙ settings (second row, under the language): one button per model in
+  `MEETING_COPILOT_MODELS` (Sonnet · Opus · Haiku by default), the one the suggestions come from now pressed; a
+  tap starts a fresh AI on that model straight away (see `MEETING_COPILOT_MODELS`). With one model only, the row
+  is hidden. **Clear**, at the end of the header (after a confirmation) takes the cards (Say this, Ask this,
   Corrections, Relevant facts, Look answers) and the transcript lines off the page, on every device, also
   after a reload (the transcript lines come back if the copilot restarts or Muesli pauses and resumes the meeting); what comes later shows as usual (a card the AI already made is not made again after a
   Clear, as before it). Nothing is deleted: the saved session, the log and the
@@ -106,7 +111,7 @@ meeting-copilot eval FILE.jsonl --yes   score the answers on your own questions:
 
 ### Language
 
-The menu at the top of the page (phone and Mac) picks the language of the suggestions, the
+The **Language** menu, the first row of the page's ⚙ settings (phone and Mac), picks the language of the suggestions, the
 facts and the Look answers: **Auto** (the language the meeting is using), English, Português
 (Brasil), Español, Français, Deutsch or Italiano. Your `MEETING_COPILOT_LANGUAGE` value shows up
 as one more choice when it is not one of these (`spanish`, `Español` or `português do Brasil` select
@@ -193,6 +198,10 @@ Every key:
 | `MEETING_COPILOT_API_CREDIT` | `claude-credito` | Optional wrapper for the AI calls (`on` = this default name) ([api-credit](https://github.com/lucas-saldanha-werneck/api-credit)). When this command is installed (on PATH or in `~/.local/bin`), calls go through it: your plan's monthly API credit first, and the same call again on the subscription when the API refuses. Not installed: nothing changes. `off` never uses it |
 | `MEETING_COPILOT_MODEL` | `sonnet` | Model for suggestions (`MEETING_COPILOT_DATA_MODEL` for fact search) |
 | `MEETING_COPILOT_SEARCH_DIRS` | empty | Folders the AI may search for facts, separated by `:` |
+| `MEETING_COPILOT_PRIORITY_DIRS` | empty | Folders the fact search looks in first (past meetings), separated by `:`: their lines score 2 times more. One inside a search folder is searched with it; any other is searched on this Mac. Needs the fact search on (see [Meeting doc](#meeting-doc)) |
+| `MEETING_COPILOT_PREP_DIR` | empty | The folder of meeting docs (`.md`, `.markdown`, `.txt`, subfolders too); the page's ⚙ changes it (see [Meeting doc](#meeting-doc)) |
+| `MEETING_COPILOT_CALENDAR_CMD` | empty | A command that prints your calendar's events as JSON, for the automatic doc pick; `{time_min}` / `{time_max}` become UTC times |
+| `MEETING_COPILOT_CALENDAR_S` / `CALENDAR_SOON_MIN` | `300` / `15` | How often the calendar is read (seconds), and how many minutes before its start an event counts |
 | `MEETING_COPILOT_MCP_CONFIG` | empty | An MCP config file (`{"mcpServers": {...}}`) for fact search |
 | `MEETING_COPILOT_FACT_MODE` | `tools` | `fast` (needs a TypeSafe key and search folders; it sends the transcript, the search words and the lines found to TypeSafe): Jev gate, text search, Jev pick, small-model check (see [Fast fact search](#fast-fact-search)); `tools`: only the AI with tools |
 | `MEETING_COPILOT_FACT_GATE_MIN` / `FACT_PICK_MIN` | `0.5` / `0.8` | How sure Jev must be that a fact is asked / that its pick is the fact (0 to 1) |
@@ -222,7 +231,7 @@ Every key:
 | `MEETING_COPILOT_PERSISTENT_AI` | `1` | `1`: one kept-open `claude` process per meeting for the suggestions (see "The kept-open AI process"). `0`: a new `claude -p` per round |
 | `MEETING_COPILOT_SILENT_ROUNDS` | `5` | "AI silent" notice on the page: after this many suggestions rounds in a row where people spoke and no suggestion came (empty lists, an answer that was not JSON, or a failed round; apart from the slow-AI signs), and `SILENT_S` since the first of them, the page says so and offers the other models as buttons. `0`: never |
 | `MEETING_COPILOT_SILENT_S` | `120` | ... and only once no suggestion came for this long. Rounds run every few seconds, so 5 empty rounds alone is a normal pause: in a 25-minute meeting with suggestions every 8 s (median, 64 s at most) the rounds-only rule still fired 16 times |
-| `MEETING_COPILOT_MODELS` | `sonnet,opus,haiku` | The model buttons under the page header, one per model, in this order (the "AI silent" notice offers the others too). A tap switches straight to that model: a fresh suggestions process, without the earlier conversation (seeded with the goals and the recent transcript, as after any replacement). `MEETING_COPILOT_MODEL` is where it starts. Until a restart; the fact search keeps its model, and Look too unless `MEETING_COPILOT_LOOK_FAST_MODEL` is empty (then it follows `MODEL`) |
+| `MEETING_COPILOT_MODELS` | `sonnet,opus,haiku` | The model buttons in the page's ⚙ settings, one per model, in this order (the "AI silent" notice offers the others too). A tap switches straight to that model: a fresh suggestions process, without the earlier conversation (seeded with the goals and the recent transcript, as after any replacement). `MEETING_COPILOT_MODEL` is where it starts. Until a restart; the fact search keeps its model, and Look too unless `MEETING_COPILOT_LOOK_FAST_MODEL` is empty (then it follows `MODEL`) |
 | `MEETING_COPILOT_AI_FIRST_BYTE_S`, `_AI_ROUND_S` | `6`, `10` | Watchdog of a suggestions round on the kept-open process: seconds to the API's first byte, and to the answer |
 | `MEETING_COPILOT_REMOTE` | empty (off) | The command that starts `claude` on another machine, e.g. `ssh myserver docker exec -i copilot-ai claude`: the AI calls run there, and here while it does not answer. See [Run the AI on a server](#run-the-ai-on-a-server) |
 | `MEETING_COPILOT_REMOTE_PATHS` | empty | `local=remote` folder pairs (separated by `:`) that map the search folders to their copies on that machine |
@@ -526,6 +535,49 @@ needed. On by default when `MEETING_COPILOT_CAMERA=1` (`MEETING_COPILOT_LOOK=1` 
 - Frames stay only on the Mac, in `<data folder>/frames/-1/`, and are deleted when Look stops (the button,
   leaving the page or locking the phone while it shows live video, or the copilot stopping), whatever
   `KEEP_FRAMES` says. Answers stay on the page until the next tap on Look; they are not saved with any meeting.
+
+## Meeting doc
+
+Prepare a Markdown file for a meeting (an interview, a sales call): who you meet, the stories and numbers you
+want to tell, answers to the questions you expect. Put it in a folder of such files and name that folder in
+`MEETING_COPILOT_PREP_DIR` (or in the ⚙ on the page: **Prep folder**, which takes only a folder inside
+`MEETING_COPILOT_PREP_DIR`, a search folder or a priority folder, so a logged-in phone cannot point it at any
+folder of the Mac). Then, under **Meeting doc, objective
+and goals**, the **Meeting doc** list shows the folder's `.md`, `.markdown` and `.txt` files (subfolders too,
+up to 4 levels; hidden files and `README.md` left out), newest first. Other files (`.html`, `.pdf`) are not
+listed: save the doc as Markdown.
+
+- **Whole in every round.** The doc's first 12000 characters go into the suggestions prompt (and the fact
+  search's and the Ask box's), so the AI needs no search to use it. On the kept-open AI process it goes once,
+  and again only when you pick another doc or save the file (it is checked every 5 s).
+- **Prepared answers first.** When the doc has a prepared answer, story or number for what is being discussed,
+  "Say this" is built on it first, with its words and numbers. This order travels with the doc, so it also
+  works with your own prompt file.
+- **The fact search looks there first.** A line of the doc scores 3 times more than a line of your notes, so
+  a longer doc (past 12000 characters) is still found whole. The AI with tools never gets the prep folder
+  itself (it can be any folder): only the doc's text, in its message. The doc is searched on this Mac, also with the
+  remote search, so a doc saved a minute ago counts (the server's copy can be 10 minutes old). With the
+  hybrid search of a typed question (`MEETING_COPILOT_SEMANTIC=1`) the doc's lines take part in the fusion by
+  rank, without the 3 times boost.
+- **Past meetings next.** `MEETING_COPILOT_PRIORITY_DIRS` names folders the fact search looks in before the
+  rest, for example your saved sessions (`MEETING_COPILOT_SESSIONS_DIR`) and meeting notes: their lines score
+  2 times more. A priority folder inside a search folder is searched with it (on the server too, with the same
+  boost); any other is searched on this Mac, so keep those small.
+- **Picked by itself.** The list starts on **Automatic**: the live meeting's title, and with
+  `MEETING_COPILOT_CALENDAR_CMD` the calendar event happening now (or starting within
+  `MEETING_COPILOT_CALENDAR_SOON_MIN` minutes; 0: only events under way), pick the doc whose file name shares the most words with the
+  title (words every doc has, and "meeting", "interview", "call", count for nothing). Name the doc after the
+  company or the person, e.g. `acme-interview.md` for "Ana and Lucas - ACME interview". Below the list the page
+  says which doc is in use and why. Once a meeting has been on for `CALENDAR_SOON_MIN` minutes, only the events happening now count, so the next
+  meeting's doc does not take over in this one's last minutes. A pick by hand (a doc, or **None**) wins for that meeting; a new meeting
+  picks again, unless you picked the doc before it started (with no meeting on, or in the last 15 minutes of the one
+  before).
+- **The calendar command** prints the events as JSON: Google Calendar's events list (`{"items": [...]}`) or a
+  list of events with `summary`, `start.dateTime` and `end.dateTime`. With the
+  [Google Workspace CLI](https://github.com/googleworkspace/cli) logged in:
+  `MEETING_COPILOT_CALENDAR_CMD=gws calendar events list --params '{"calendarId":"primary","timeMin":"{time_min}","timeMax":"{time_max}","singleEvents":true,"orderBy":"startTime"}'`
+  (another calendar: its id in place of `primary`). It runs every `MEETING_COPILOT_CALENDAR_S` seconds (300)
+  while a prep folder is set; when it fails, the page says why and the meeting title still picks.
 
 ## Spoken questions
 
@@ -857,9 +909,11 @@ With neither search folders nor MCP, the "Relevant facts" panel says fact search
 - The Muesli database is opened read-only and never written.
 - The transcript of the last 3 minutes, your goals and the items already shown are sent to Claude through `claude -p` (on the kept-open process: once, then only the new lines each round). With screen sharing or the phone camera turned on for a meeting, the newest frames go too (see "Screen and camera"). In Look mode, after you tap **Look**, the newest camera frames and the questions you type go to Claude (see "Look mode"). With a TypeSafe key set, the newest Look frame also goes to TypeSafe (Jev) for the gate, and in the fast fact search (`MEETING_COPILOT_FACT_MODE=fast`) the transcript of the last 3 minutes, the candidate search words and the lines found in your notes (with their file names) go to TypeSafe. Nothing else leaves the machine.
 - With own transcription set up, while it records (only when Muesli stops, by default) the Mac's microphone audio goes over ssh to the `MEETING_COPILOT_ASR` machine, or to Deepgram when that fails and a Deepgram key is set (see [Own transcription](#own-transcription-when-muesli-stops)).
+- The prep folder is set in your config; the page's ⚙ (any logged-in device) can move it only inside that folder, a search folder or a priority folder; the `.md`, `.markdown` and `.txt` names in it are listed on the page, and the doc picked there goes to Claude. Point it only at a folder of meeting docs. In the fast fact search (`MEETING_COPILOT_FACT_MODE=fast`), lines found in the doc go to TypeSafe too, like the lines found in your notes.
+- The meeting doc you pick (or that the calendar picks) goes to Claude with the transcript, every round on a one-shot call, once (and when it changes) on the kept-open process. With `MEETING_COPILOT_CALENDAR_CMD`, the copilot runs that command on this Mac; event titles stay on the Mac.
 - With `MEETING_COPILOT_REMOTE`, that same AI input goes over ssh to the machine you name, and the fact search reads that machine's copy of your search folders (see [Run the AI on a server](#run-the-ai-on-a-server)).
 - Sessions (full transcript plus suggestions) are saved as JSON files readable only by your user. A meeting saved again (the copilot restarted, or the meeting stopped and recorded again) gets a new file with `-2`, `-3`, and so on, so nothing earlier is overwritten.
-- The fact search may read files only inside the search folders: Read, Grep and Glob are allowed with a path rule for each folder, so a request in the meeting to open any other file is refused. The AI runs in an empty folder of its own and loads no Claude Code settings files, so no hook planted in a search folder runs with it.
+- The fact search may read files only inside the search folders (and the priority folders): Read, Grep and Glob are allowed with a path rule for each folder, so a request in the meeting to open any other file is refused. The AI runs in an empty folder of its own and loads no Claude Code settings files, so no hook planted in a search folder runs with it.
 - The page answers only on 127.0.0.1 / localhost (plus any `MEETING_COPILOT_EXTRA_HOSTS`, and, with `MEETING_COPILOT_LAN=1`, private addresses on the home network, where POSTs must come from the page's own `http://<host>` origin), checks the `Host` header against DNS rebinding, and accepts POSTs only from its own origin. Every request (the page, `/state` and each POST) needs a login: the cookie of a browser that typed a pairing code, the token cookie (set by the launcher's one-time link or a `?token=` URL), or the token as an `Authorization: Bearer` header; anything else gets `401` (a browser gets the login page). The code is never shown to a browser that is not logged in: only the Mac's screen (the notification of **Request a code**), `meeting-copilot status`/`code` and a logged-in page show it. This Mac's own LAN address is logged in with no code (see "Logging in"), never through the tunnel or the local listener. The login POST passes the same `Host` and origin checks as every POST, and the code is compared in constant time. The token file and `devices.json` are readable only by your user, so other users' programs and web pages cannot read the meeting; a program running as you can still read the files.
 
 ## Uninstall
