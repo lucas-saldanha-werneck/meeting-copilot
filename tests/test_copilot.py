@@ -6096,6 +6096,23 @@ class RemoteAI(unittest.TestCase):
         self.assertIn('<button id="clear"', page)
         self.assertIn('post("/clear", {})', page)
 
+    def test_page_has_the_language_and_model_in_the_settings(self):
+        with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
+            page = f.read()
+        header = page[page.index("<header>"):page.index("</header>")]
+        gear = page[page.index('<section id="gear"'):]
+        gear = gear[:gear.index("</section>")]
+        # the language menu and the model buttons are the first two rows of the settings; Clear stays in the header
+        self.assertNotIn('id="lang"', header)
+        self.assertNotIn('id="models"', header)
+        self.assertIn('<button id="clear"', header)
+        self.assertLess(gear.index('id="langrow"'), gear.index('id="modelrow"'))
+        self.assertLess(gear.index('id="modelrow"'), gear.index('id="ownmode"'))
+        self.assertIn('<select id="lang"', gear)
+        self.assertIn('<span id="models"', gear)
+        # one model only: the whole row is hidden
+        self.assertIn('getElementById("modelrow").style.display = names.length > 1 ? "" : "none"', page)
+
 
 class Seed(unittest.TestCase):
     def setUp(self):
