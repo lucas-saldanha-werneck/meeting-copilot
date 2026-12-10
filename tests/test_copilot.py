@@ -6067,6 +6067,7 @@ class RemoteAI(unittest.TestCase):
             page = f.read()
         self.assertIn("screenWake(true);", page)   # open page = screen on, meeting or not
         self.assertIn('wakeLog("refused"', page)   # each step goes to the Mac's log
+        self.assertIn('id="wakenote"', page)   # refused until a touch: the page asks for one
         self.assertIn('wakeLog("released by the browser"', page)
         self.assertIn('navigator.wakeLock.request("screen")', page)
         self.assertIn('addEventListener("release"', page)

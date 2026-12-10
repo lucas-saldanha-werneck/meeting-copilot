@@ -11,7 +11,8 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--txt); font: 14px/1.45 -apple-system, system-ui, sans-serif; }
-  header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  header { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  header > .pill:empty, #metrics:empty, #latency:empty { display: none; }   /* empty items take no gap */
   header h1 { font-size: 15px; margin: 0; }
   .pill { padding: 2px 8px; border-radius: 99px; background: var(--card); color: var(--dim); font-size: 12px; }
   .live { background: #3a1214; color: #ff9a9a; }
@@ -78,15 +79,17 @@
   #silent { display: none; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; }
   #silent > span:first-child { flex: 1 1 20ch; }
   #silentmodels { display: flex; gap: 8px; flex-wrap: wrap; }
-  /* the model buttons and Clear, always under the header */
-  #bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 16px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  /* the model buttons and Clear, at the end of the header: on the same line when there is room */
+  #bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-left: auto; font-size: 13px; }
   #bar .lbl { color: var(--dim); font-size: 12px; }
   #models { display: flex; gap: 4px; flex-wrap: wrap; }
   #models button, #silentmodels button, #clear { min-height: 36px; }
   #models button[aria-pressed="true"] { background: var(--say); color: var(--bg); font-weight: 600; }
-  #clear { margin-left: auto; }
-  #barmsg { display: none; flex-basis: 100%; color: var(--dim); font-size: 12px; }
+  #clear { margin-left: 4px; }
+  #barmsg { display: none; padding: 6px 16px; color: var(--dim); font-size: 12px; }
   #barmsg.warn { color: var(--corr); }
+  /* Safari holds the screen only after a touch: until then this asks for one */
+  #wakenote { display: none; width: calc(100% - 32px); margin: 8px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; text-align: left; }
   #vision { display: none; gap: 12px; align-items: flex-start; flex-wrap: wrap; padding: 0 16px 8px; color: var(--dim); font-size: 12px; }
   #vision figure { margin: 0; }
   #vision img { display: block; max-width: 220px; max-height: 140px; border: 1px solid var(--line); border-radius: 6px; }
@@ -119,14 +122,15 @@
   <button id="pair" title="Show a code to log in another browser or device">Pair a device</button>
   <button id="gearbtn" title="Settings" aria-label="Settings" aria-expanded="false">⚙</button>
   <select id="lang" aria-label="Language" title="Language of the suggestions, facts and Look answers (from the next round)"></select>
+  <span id="bar">
+    <span class="lbl" id="modelslbl">Model</span>
+    <span id="models" role="group" aria-labelledby="modelslbl"></span>
+    <button id="clear" title="Clear the cards and lines on this page, on every device (the saved session and the notes keep them)">Clear</button>
+  </span>
 </header>
 
-<div id="bar">
-  <span class="lbl" id="modelslbl">Model</span>
-  <span id="models" role="group" aria-labelledby="modelslbl"></span>
-  <button id="clear" title="Clear the cards and lines on this page, on every device (the saved session and the notes keep them)">Clear</button>
-  <span id="barmsg" role="status"></span>
-</div>
+<div id="barmsg" role="status"></div>
+<button id="wakenote" type="button">The screen may turn off: tap here to keep it on</button>
 
 <div id="silent" role="status">
   <span id="silentmsg"></span>
@@ -605,16 +609,19 @@ const wakeDevice = (navigator.maxTouchPoints > 1 ? "touch " : "") +
 function wakeLog(event, detail) {
   post("/wake", { event, detail: String(detail || ""), device: wakeDevice, api: !!navigator.wakeLock }, true).catch(() => {});
 }
+function wakeNote() {
+  document.getElementById("wakenote").style.display = sw.tap && sw.want ? "block" : "none";
+}
 async function screenWake(want, user) {
   if (want !== undefined) sw.want = want;
   if (!navigator.wakeLock) { if (want && !sw.noapi) { sw.noapi = true; wakeLog("no wake lock in this browser"); } return; }
-  if (!sw.want) { const l = sw.lock; sw.lock = null; if (l) try { await l.release(); } catch {} return; }
+  if (!sw.want) { wakeNote(); const l = sw.lock; sw.lock = null; if (l) try { await l.release(); } catch {} return; }
   if ((sw.lock && !sw.lock.released) || sw.busy || document.hidden) return;
   if (sw.tap && !user) return;
   sw.busy = true; sw.at = Date.now();
   try {
     const l = await navigator.wakeLock.request("screen");
-    sw.tap = false;
+    sw.tap = false; wakeNote();
     wakeLog("screen held");
     if (sw.want) {
       sw.lock = l;
@@ -629,7 +636,7 @@ async function screenWake(want, user) {
   } catch (ex) {
     console.log("screen wake lock refused: " + (ex && ex.name || "error"));
     wakeLog("refused", (ex && ex.name || "error") + (ex && ex.message ? ": " + ex.message : ""));
-    if (ex && ex.name === "NotAllowedError") sw.tap = true;
+    if (ex && ex.name === "NotAllowedError") { sw.tap = true; wakeNote(); }
   }
   sw.busy = false;
 }
