@@ -6066,8 +6066,8 @@ class RemoteAI(unittest.TestCase):
         with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
             page = f.read()
         self.assertIn("screenWake(true);", page)   # open page = screen on, meeting or not
-        self.assertIn('nosleep.setAttribute("playsinline"', page)   # Safari backup: muted looping video
-        self.assertIn("nosleep.muted = true", page)
+        self.assertIn('wakeLog("refused"', page)   # each step goes to the Mac's log
+        self.assertIn('wakeLog("released by the browser"', page)
         self.assertIn('navigator.wakeLock.request("screen")', page)
         self.assertIn('addEventListener("release"', page)
         self.assertIn('ex.name === "NotAllowedError"', page)

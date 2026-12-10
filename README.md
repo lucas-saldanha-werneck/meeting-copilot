@@ -602,7 +602,7 @@ How it works:
   sends it to the same transcription server, and its lines go first, as with *First*, while Muesli only fills the
   gaps. For a call on the phone with Muesli on the Mac hearing only the room: put the page on a tablet near you and
   tap the button. Keep that page open, in front, with the screen on (the page keeps it on while it is open,
-  with a tiny muted video as a backup on Safari after the first touch); a page in the background or a locked screen sends nothing, and the ⚙ says `no audio from the iPad`.
+  and writes each step of it, held, refused or released, to the log as `screen wake`); a page in the background or a locked screen sends nothing, and the ⚙ says `no audio from the iPad`.
   After 90 s with no audio from it the device's microphone counts as off and the Mac's page may record again. The
   page needs a secure address (the LAN `https://` address or a tunnel, as for the camera). A phone that is itself
   in a call cannot record: iOS gives the microphone to the call. One page records at a time; the button on any

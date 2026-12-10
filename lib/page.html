@@ -599,9 +599,15 @@ camEl("camfile").onchange = async ev => {
 // ask again when it is visible again. A refusal (Safari wants a touch) arms sw.tap: until then only a touch
 // or the page coming back asks again (not every poll). `user` marks those two calls.
 const sw = { lock: null, want: false, busy: false, tap: false, at: 0, fails: 0 };
+// every step of the screen wake goes to the Mac's log, so a screen that went dark can be traced to its cause
+const wakeDevice = (navigator.maxTouchPoints > 1 ? "touch " : "") +
+  (matchMedia("(display-mode: standalone)").matches ? "home-screen app" : "browser tab");
+function wakeLog(event, detail) {
+  post("/wake", { event, detail: String(detail || ""), device: wakeDevice, api: !!navigator.wakeLock }, true).catch(() => {});
+}
 async function screenWake(want, user) {
   if (want !== undefined) sw.want = want;
-  if (!navigator.wakeLock) return;
+  if (!navigator.wakeLock) { if (want && !sw.noapi) { sw.noapi = true; wakeLog("no wake lock in this browser"); } return; }
   if (!sw.want) { const l = sw.lock; sw.lock = null; if (l) try { await l.release(); } catch {} return; }
   if ((sw.lock && !sw.lock.released) || sw.busy || document.hidden) return;
   if (sw.tap && !user) return;
@@ -609,10 +615,12 @@ async function screenWake(want, user) {
   try {
     const l = await navigator.wakeLock.request("screen");
     sw.tap = false;
+    wakeLog("screen held");
     if (sw.want) {
       sw.lock = l;
       l.addEventListener("release", () => {
         if (sw.lock !== l) return;
+        wakeLog("released by the browser", document.hidden ? "page hidden" : "page visible");
         sw.lock = null;
         if (!document.hidden && Date.now() - sw.at >= 1000) screenWake();   // dropped at once: wait for the next poll
       });
@@ -620,28 +628,13 @@ async function screenWake(want, user) {
     else l.release().catch(() => {});
   } catch (ex) {
     console.log("screen wake lock refused: " + (ex && ex.name || "error"));
+    wakeLog("refused", (ex && ex.name || "error") + (ex && ex.message ? ": " + ex.message : ""));
     if (ex && ex.name === "NotAllowedError") sw.tap = true;
   }
   sw.busy = false;
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) screenWake(undefined, true); });
+document.addEventListener("visibilitychange", () => { wakeLog(document.hidden ? "page hidden" : "page visible"); if (!document.hidden) screenWake(undefined, true); });
 document.addEventListener("pointerdown", () => { if (sw.tap) screenWake(undefined, true); });
-// Backup for Safari, where the wake lock is refused or dropped (home-screen apps, Low Power Mode): a tiny
-// muted video playing in a loop keeps the screen on, as watching a video does. Safari plays it only after a
-// touch, so the first touch starts it; it stops when the page stops holding the screen.
-const nosleep = document.createElement("video");
-nosleep.setAttribute("playsinline", ""); nosleep.setAttribute("muted", ""); nosleep.muted = true; nosleep.loop = true;
-nosleep.setAttribute("aria-hidden", "true");
-nosleep.style.cssText = "position:fixed;width:1px;height:1px;opacity:0.01;left:0;bottom:0;pointer-events:none";
-nosleep.src = "data:video/mp4;base64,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ZT0yNCBjaHJvbWFfbWU9MSB0cmVsbGlzPTIgOHg4ZGN0PTEgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9OCBiX3B5cmFtaWQ9MiBiX2FkYXB0PTIgYl9iaWFzPTAgZGlyZWN0PTMgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0xIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NjAgcmM9Y3JmIG1idHJlZT0xIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAADWWIgQAC3/0Y7wKTcBkBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwAAAAlBmggtiCv/voABGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBw==";
-document.body.appendChild(nosleep);
-function nosleepSync() {
-  if (sw.want && !document.hidden) { if (nosleep.paused) nosleep.play().catch(() => {}); }
-  else if (!nosleep.paused) nosleep.pause();
-}
-document.addEventListener("pointerdown", nosleepSync);
-document.addEventListener("visibilitychange", nosleepSync);
-setInterval(nosleepSync, 5000);
 // leaving the page (or the phone locking) turns the camera off, on the Mac too (keepalive: the request
 // still goes out while the page is being frozen or closed)
 const camHide = () => { if (cam.stream) { const p = camOffPath(); camStopLocal(); post(p, { on: false }, true).catch(() => {}); } };
