@@ -201,7 +201,7 @@
 #MEETING_COPILOT_SILENT_ROUNDS=5
 # ...and only once no suggestion came for this many seconds. Default: 120.
 #MEETING_COPILOT_SILENT_S=120
-# The model buttons under the page header, one per model in this order; a tap
+# The model buttons in the page's ⚙ settings, one per model in this order; a tap
 # switches straight to that model, with a fresh AI process without the earlier
 # conversation.
 # MODEL is where it starts (put first when it is not in the list). Until a restart.

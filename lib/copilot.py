@@ -3021,7 +3021,7 @@ class AssistSession:
         self.started = 0.0
         self.seeded = False                  # has had its first message (goals + recent transcript)
         self.sent_upto = 0                   # last transcript line id it has seen
-        self.goals_sent = None               # (objective, goal texts) as it last saw them
+        self.goals_sent = None               # (objective, goal texts, doc signature) as it last saw them
         self.clears_sent = 0                 # E.clears as it last saw it (the "screen cleared" note goes once)
         self.turns = 0
         self.tokens = 0                      # context size at its last answer
