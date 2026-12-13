@@ -6318,7 +6318,10 @@ class Live(unittest.TestCase):
                         MEETING_COPILOT_DB=self.db, MEETING_COPILOT_PORT=str(self.port),
                         MEETING_COPILOT_SESSIONS_DIR=self.sessions,
                         MEETING_COPILOT_POLL_S="0.2", MEETING_COPILOT_ASSIST_S="0.5",
-                        MEETING_COPILOT_DATA_S="0.5", PYTHONIOENCODING="utf-8")
+                        MEETING_COPILOT_DATA_S="0.5", PYTHONIOENCODING="utf-8",
+                        # the fake meeting's labels are elapsed times ("00:01:05"): in the first hour after
+                        # midnight some read as clock times hours old, and the stale guard would hold every round
+                        MEETING_COPILOT_STALE_S="0")
         self.proc = None
         self.out = os.path.join(t, "copilot.log")
         fake_meeting.prepare(copilot.Path(self.db))
