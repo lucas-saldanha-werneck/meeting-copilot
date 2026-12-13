@@ -17,6 +17,7 @@ Configuration: environment variables or ~/.config/meeting-copilot/config (see RE
 from __future__ import annotations
 
 import argparse
+import array
 import atexit
 import base64
 import hashlib
@@ -1134,6 +1135,10 @@ class Settings:
             self.notices.append(f"MEETING_COPILOT_CAPTURE_ENGINE must be Deepgram or Parakeet, using Deepgram: {ce}")
             ce = "deepgram"
         self.capture_engine = ce.capitalize()
+        # NO_AUDIO_S: a transcription that is on (the page's microphone or the native capture) and gets no sound
+        # for this long during a live meeting shows a red notice on every page (12/12: "First" was on for minutes
+        # with no audio, and only the log could tell)
+        self.no_audio_s = self._num(g, "NO_AUDIO_S", 15.0)
         # Look in two passes: a fast model answers every round; a deep model re-checks, in the background, when
         # the gate says a question is on the screen or a question was typed. LOOK_FAST_MODEL empty: MODEL.
         # LOOK_DEEP_MODEL empty (or off): no deep pass. The gate (Jev) needs a TypeSafe key, see typesafe_key().
@@ -6992,7 +6997,7 @@ class OwnTranscription:
             changed = True
         with self.lock:
             eng = self.engine
-            if self.capture and eng is not None and eng.ready and t - self.page_at > OWN_PAGE_S \
+            if self.capture and eng is not None and eng.ready and t - self.page_at > S.no_audio_s \
                     and not self.page_warned:
                 # the capture is on and nothing records: its lines never come (12/12 interview: "First" on for
                 # 6 min and not one own line reached the AI); said once in the log, the page says it all along
@@ -7075,7 +7080,9 @@ class OwnTranscription:
                     own = f"own transcription listening ({eng.name}), used if Muesli stops"
                 status = f"{muesli} · {own}"
             lags = sorted(self.lags)
+            quiet = t - self.page_at if self.capture and live else 0.0
             return {
+                "no_audio": round(quiet) if quiet > S.no_audio_s else 0,
                 "mode": setting, "modes": [{"value": m, "label": OWN_MODE_LABELS[m]} for m in OWN_MODES],
                 "engines": engines, "capture": self.capture and live, "active": self.active,
                 "engine": eng.name if eng is not None else "", "status": status, "lines": self.n_lines,
@@ -7135,6 +7142,14 @@ class NativeCapture:
         self.spans: list[tuple[float, float]] = []
         self.lags: list[float] = []
         self.n_lines = 0
+        # the self-test of each capture: sound from each side, and a spoken clip sent through the engine comes back
+        self.ch_audio: dict[int, float] = {}   # channel -> last audio frame
+        self.ch_loud: dict[int, float] = {}    # channel -> last frame with sound above silence
+        self.ch_lines: dict[int, int] = {}     # channel -> lines that came back
+        self.probe_at = 0.0                    # when the clip was sent (0: not yet)
+        self.probe_back = 0.0                  # when its line came back
+        self.probe_text = ""
+        self.probe_engine = None
 
     # -- state for the others
     def live(self) -> bool:
@@ -7214,6 +7229,8 @@ class NativeCapture:
             self.server, self.conn, self.running = srv, None, True
             self.started, self.audio_at, self.err, self.info = t, t, "", []
             self.engines, self.first, self.samples = {}, {}, {}
+            self.ch_audio, self.ch_loud, self.ch_lines = {}, {}, {}
+            self.probe_at, self.probe_back, self.probe_text = 0.0, 0.0, ""
         print(f"{clock(t)} native capture: starting (call sound + microphone, to {self.engine_order()[0]})",
               flush=True)
         threading.Thread(target=self._serve, args=(srv,), daemon=True).start()
@@ -7222,6 +7239,9 @@ class NativeCapture:
     def stop(self, why: str) -> None:
         with self.lock:
             srv, conn, engines = self.server, self.conn, list({id(e): e for e in self.engines.values()}.values())
+            if self.probe_engine is not None and self.probe_engine not in engines:
+                engines.append(self.probe_engine)
+            self.probe_engine = None
             was = self.running
             self.server, self.conn, self.running, self.engines = None, None, False, {}
         for x in (conn, srv):
@@ -7286,6 +7306,9 @@ class NativeCapture:
             if not self.running:
                 return
             self.audio_at = t
+            self.ch_audio[ch] = t
+            if pcm_loud(data):
+                self.ch_loud[ch] = t
             if ch not in self.first:   # when its first sample was heard: this piece's end minus its length
                 self.first[ch] = t - len(data) / 2 / 16000.0
             start = self.first[ch]
@@ -7325,7 +7348,37 @@ class NativeCapture:
                 return None
             self.engines[ch] = eng
             self.engine_name = name
+            probe = not self.probe_at
+            if probe:
+                self.probe_at = now()
+        if probe:
+            self._probe(name, eng)
         return eng
+
+    def _probe(self, name: str, eng) -> None:
+        """The self-test's spoken clip (lib/probe.pcm, "Testing, one, two, three") through the same engine: its
+        line coming back proves the transcription path; it never joins the transcript."""
+        try:
+            clip = (Path(__file__).resolve().parent / "probe.pcm").read_bytes()
+        except OSError as ex:
+            with self.lock:
+                self.probe_text = f"no test clip ({ex})"
+            return
+        if isinstance(eng, ParakeetEngine):
+            eng.feed_pcm(PROBE_CHANNEL, now(), clip)
+            return
+        try:
+            pe = DeepgramEngine(deepgram_key(), lambda text, t0, t1, _n, _s: self.on_channel(
+                PROBE_CHANNEL, text, t0, t1), lambda e, why: None, pcm=True)
+        except OSError as ex:
+            with self.lock:
+                self.probe_text = f"{name}: {ex}"
+            return
+        pe.new_stream(now())
+        for i in range(0, len(clip), 3200):
+            pe.feed(clip[i:i + 3200])
+        with self.lock:
+            self.probe_engine = pe
 
     def on_fail(self, engine, why: str) -> None:
         with self.lock:
@@ -7348,6 +7401,17 @@ class NativeCapture:
         if not text:
             return
         t = now()
+        if ch == PROBE_CHANNEL:
+            with self.lock:
+                if self.running and not self.probe_back:
+                    self.probe_back, self.probe_text = t, text[:80]
+                    print(f"{clock(t)} native capture: self-test clip came back in {t - self.probe_at:.1f} s "
+                          f"({text[:40]!r})", flush=True)
+                pe, self.probe_engine = self.probe_engine, None
+            if pe is not None:
+                pe.stop()
+            CHANGES.bump()
+            return
         who = next(w for c, w in CAPTURE_CHANNELS.values() if c == ch)
         start = parse_iso((E.meeting or {}).get("start"))
         base = start.timestamp() if start else t0
@@ -7359,17 +7423,66 @@ class NativeCapture:
             self.lags = (self.lags + [round(t - t1, 2)])[-OWN_LAGS:]
             self.spans = _recent_spans(self.spans + [(t0, t1)], t)
             self.n_lines += 1
+            self.ch_lines[ch] = self.ch_lines.get(ch, 0) + 1
         add_lines([line], t)
+        CHANGES.bump()
 
     def public(self) -> dict:
         with self.lock:
             lags = sorted(self.lags)
             return {
+                "selftest": self.selftest(),
+                "failed": (not self.running and bool(self.err) and E.meeting is not None and S.native_capture
+                           and bool(capture_exe())),
+                "no_audio": round(now() - self.audio_at) if self.running and now() - self.audio_at > S.no_audio_s else 0,
                 "installed": bool(capture_exe()), "on": S.native_capture, "running": self.running,
                 "connected": self.conn is not None, "engine": self.engine_name if self.running else "",
                 "lines": self.n_lines, "error": self.err, "info": list(self.info),
                 "lag": {"last": self.lags[-1], "median": lags[len(lags) // 2], "n": len(lags)} if lags else None,
             }
+
+
+    def selftest(self) -> list[dict]:
+        """For the page, one item per check: {name, state ok|wait|bad, text}. Call with self.lock held."""
+        if not self.running:
+            return []
+        t = now()
+        grace = t - self.started < S.no_audio_s
+        out = []
+        for ch, (label, side) in ((1, ("Microphone", "you")), (0, ("Call sound", "the others"))):
+            n = self.ch_lines.get(ch, 0)
+            if n:
+                out.append({"name": label, "state": "ok", "text": f"{n} line(s) of {side} transcribed"})
+            elif ch in self.ch_loud and t - self.ch_loud[ch] < 60:
+                out.append({"name": label, "state": "ok", "text": "sound comes in"})
+            elif ch in self.ch_audio and t - self.ch_audio[ch] < S.no_audio_s:
+                out.append({"name": label, "state": "wait", "text": "connected, silent so far"})
+            else:
+                out.append({"name": label, "state": "wait" if grace else "bad",
+                            "text": "waiting for sound" if grace else f"no sound for {S.no_audio_s:g} s"})
+        if self.probe_back:
+            out.append({"name": "Transcription", "state": "ok",
+                        "text": f"{self.engine_name}: test clip back in {self.probe_back - self.probe_at:.1f} s"})
+        elif self.probe_at and t - self.probe_at > S.no_audio_s:
+            out.append({"name": "Transcription", "state": "bad",
+                        "text": f"{self.engine_name}: test clip not back after {t - self.probe_at:.0f} s"
+                        + (f" ({self.probe_text})" if self.probe_text else "")})
+        else:
+            out.append({"name": "Transcription", "state": "wait",
+                        "text": self.probe_text or "sending a test clip"})
+        return out
+
+
+PROBE_CHANNEL = 9   # the self-test clip's channel on the transcription server; its line never joins the transcript
+
+
+def pcm_loud(data: bytes, floor: int = 300) -> bool:
+    """Is there sound above silence in this 16-bit PCM piece (a sample every 8)?"""
+    a = array.array("h")
+    a.frombytes(data[: len(data) - len(data) % 2])
+    if sys.byteorder != "little":
+        a.byteswap()
+    return any(abs(x) > floor for x in a[::8])
 
 
 NATIVE = NativeCapture()

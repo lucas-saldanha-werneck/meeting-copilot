@@ -6482,6 +6482,39 @@ class Live(unittest.TestCase):
         self.assertIn("system audio on", " ".join(st["native"]["info"]))
         self.assertFalse(st["own"]["capture"])
         self.assertLess(st["native"]["lag"]["median"], 5)
+        # the self-test: both sides came back as lines, and the test clip went through the engine (not a line)
+        st = wait_for(lambda: (lambda s: s if s and all(i["state"] == "ok" for i in s["native"]["selftest"])
+                               else None)(self.state()), 15)
+        self.assertTrue(st, self.log())
+        self.assertFalse(any("ch9" in f["text"] for f in st["lines"]))
+        self.assertEqual(st["native"]["no_audio"], 0)
+
+    @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
+    def test_own_transcription_on_with_no_audio_raises_the_warning(self):
+        """12/12: the own transcription was on for minutes and no page sent audio, and nothing on the page said
+        so. Now /state says how long it has had no sound, and every page shows it in red."""
+        asr = shlex.join([PY, os.path.join(ROOT, "tests", "fake_asr.py")])
+        self.start(MEETING_COPILOT_ASR=asr, MEETING_COPILOT_OWN_TRANSCRIPTION="always",
+                   MEETING_COPILOT_NO_AUDIO_S="2")
+        self.speak()
+        st = wait_for(lambda: (lambda s: s if s and s["own"]["capture"] else None)(self.state()), 15)
+        self.assertTrue(st, self.log())
+        st = wait_for(lambda: (lambda s: s if s and s["own"]["no_audio"] >= 2 else None)(self.state()), 15)
+        self.assertTrue(st, "own transcription on, no audio, and no warning: " + self.log())
+        self.assertIn("no audio from the page", self.log())
+        self.assertIn(b'id="nosound"', self.request("/")[1])
+
+    @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
+    def test_native_capture_with_no_audio_raises_the_warning_and_self_test_fails(self):
+        asr = shlex.join([PY, os.path.join(ROOT, "tests", "fake_asr.py")])
+        self.start(MEETING_COPILOT_ASR=asr, MEETING_COPILOT_CAPTURE_ENGINE="Parakeet", FAKE_CAPTURE_SILENT="1",
+                   MEETING_COPILOT_NO_AUDIO_S="2",
+                   MEETING_COPILOT_CAPTURE_APP=os.path.join(ROOT, "tests", "fake_capture.py"))
+        self.speak()
+        st = wait_for(lambda: (lambda s: s if s and s["native"]["no_audio"] >= 2 else None)(self.state()), 15)
+        self.assertTrue(st, "native capture on, no audio, and no warning: " + self.log())
+        tests = {i["name"]: i["state"] for i in st["native"]["selftest"]}
+        self.assertEqual((tests["Microphone"], tests["Call sound"]), ("bad", "bad"), st["native"]["selftest"])
 
     @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
     def test_native_capture_error_is_shown_and_muesli_goes_on(self):

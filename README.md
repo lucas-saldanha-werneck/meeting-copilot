@@ -729,6 +729,13 @@ come up during one: `"$HOME/Applications/Meeting Copilot Capture.app/Contents/Ma
 | `MEETING_COPILOT_NATIVE_CAPTURE` | `1` | `0`: never start the capture app |
 | `MEETING_COPILOT_CAPTURE_APP` | `~/Applications/Meeting Copilot Capture.app` | where the app is |
 | `MEETING_COPILOT_CAPTURE_ENGINE` | `Deepgram` | `Deepgram` or `Parakeet` first; the other is the reserve |
+| `MEETING_COPILOT_NO_AUDIO_S` | `15` | a transcription that is on (native capture, or the page's microphone) and gets no sound this long during a live meeting: red notice on every page, and a log line |
+
+**Self-test.** Each capture checks itself when the meeting starts, and the page shows it as three marks (✓ / … /
+✗): *Microphone* and *Call sound* (sound comes in, then lines of that side come back) and *Transcription* (a short
+spoken test clip, `lib/probe.pcm`, sent through the same engine comes back as text; it never joins the
+transcript). No sound from either side for `NO_AUDIO_S` turns its mark red and shows the red notice; a capture that
+stops says why, in red, until it runs again.
 
 ## Open microphone (keep Muesli's microphone in use)
 

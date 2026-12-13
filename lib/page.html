@@ -84,6 +84,11 @@
   #aihost.out { color: var(--corr); }
   #silent { display: none; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; }
   #silent > span:first-child { flex: 1 1 20ch; }
+  #nosound { display: none; margin: 12px 16px 0; padding: 10px 12px; border-radius: 10px; background: #b3261e; color: #fff; font-size: 14px; font-weight: 600; }
+  #selftest { display: none; gap: 6px; flex-wrap: wrap; margin: 8px 16px 0; font-size: 12px; }
+  #selftest span { padding: 3px 8px; border-radius: 999px; border: 1px solid var(--dim); color: var(--dim); }
+  #selftest span.ok { border-color: #1e8e3e; color: #1e8e3e; }
+  #selftest span.bad { border-color: #b3261e; background: #b3261e; color: #fff; }
   #lagmsg { display: none; margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; }
   #silentmodels { display: flex; gap: 8px; flex-wrap: wrap; }
   /* Clear, at the end of the header: on the same line when there is room */
@@ -140,6 +145,8 @@
   <span id="silentmodels"></span>
 </div>
 
+<div id="nosound" role="alert"></div>
+<div id="selftest" role="status"></div>
 <div id="lagmsg" role="status"></div>
 <div id="micmsg" role="status"></div>
 <div id="devmsg" role="status"></div>
@@ -265,6 +272,7 @@ async function refresh(wait) {
   langUI(e.language, langAt);
   modelUI(e.ai_model);
   lagUI(e.transcript_lag);
+  soundUI(e);
   // MEETING_COPILOT_REMOTE: which machine runs the AI now (this Mac while the server does not answer)
   const rh = document.getElementById("aihost"), rm = e.remote;
   rh.style.display = rm ? "inline-block" : "none";
@@ -932,6 +940,32 @@ function barNote(text, warn) {
 // ---- the transcript is late: lines that reach the copilot more than transcript_lag.stale_s after they were
 // said are not answered (the suggestions wait for a fresh line); this says so, and how late, instead of cards
 // that answer what was said minutes ago.
+// ---- a transcription that is on but gets no sound: a red notice on every page (the native capture's, or the
+// page microphone's), and the native capture's self-test (each side's sound, a test clip through the engine)
+function soundUI(e) {
+  const nv = e.native || {}, o = e.own || {};
+  const el = document.getElementById("nosound");
+  const quiet = nv.no_audio || o.no_audio || (nv.failed ? -1 : 0);
+  el.style.display = e.live && quiet ? "block" : "none";
+  if (e.live && quiet) {
+    el.textContent = nv.failed && !nv.no_audio && !o.no_audio
+      ? `The live transcription stopped (${nv.error}): suggestions only come from Muesli (late). It tries again in a minute.`
+      : nv.no_audio
+      ? `The transcription gets no sound from the Mac for ${nv.no_audio} s: suggestions only come from Muesli (late). ` +
+        (nv.error ? nv.error : "Check the capture app's permissions (System Audio Recording, Microphone).")
+      : `The server transcription gets no sound for ${o.no_audio} s: open this page in Chrome on the Mac (or turn on ` +
+        "this device's microphone), or set Own transcription to Off.";
+  }
+  const st = document.getElementById("selftest");
+  const items = e.live ? (nv.selftest || []) : [];
+  st.style.display = items.length ? "flex" : "none";
+  const key = JSON.stringify(items);
+  if (st.dataset.key !== key) {
+    st.dataset.key = key;
+    st.innerHTML = items.map(i => `<span class="${esc(i.state)}" title="${esc(i.text)}">` +
+      `${i.state === "ok" ? "✓" : i.state === "bad" ? "✗" : "…"} ${esc(i.name)}: ${esc(i.text)}</span>`).join("");
+  }
+}
 function lagUI(l) {
   const el = document.getElementById("lagmsg");
   el.style.display = l && l.show ? "block" : "none";
