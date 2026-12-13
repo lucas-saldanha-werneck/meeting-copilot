@@ -204,8 +204,8 @@
 # Suggestions never answer speech said longer ago than this many seconds: when
 # the transcript arrives that late (Muesli minutes behind on a busy Mac), the
 # round waits for a fresh line, the page says how late the transcript is, and
-# the late lines go to the AI as context only. 0: answer however late. Default: 20.
-#MEETING_COPILOT_STALE_S=20
+# the late lines go to the AI as context only. 0: answer however late. Default: 45.
+#MEETING_COPILOT_STALE_S=45
 # The model buttons in the page's ⚙ settings, one per model in this order; a tap
 # switches straight to that model, with a fresh AI process without the earlier
 # conversation.

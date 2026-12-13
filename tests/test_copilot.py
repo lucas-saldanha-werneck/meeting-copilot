@@ -205,7 +205,7 @@ class Logic(unittest.TestCase):
         old = copilot.S
         try:
             copilot.S = copilot.Settings({})
-            self.assertEqual(copilot.S.stale_s, 20.0)
+            self.assertEqual(copilot.S.stale_s, 45.0)
             late = [{"id": 1, "spoken_at": 900.0}, {"id": 2, "spoken_at": 950.0}]
             self.assertEqual(copilot.stale_spoken(late, 0, 1000.0), 950.0)    # newest said 50 s ago: wait
             self.assertIsNone(copilot.stale_spoken(late, 0, 965.0))           # 15 s: answered
@@ -217,7 +217,7 @@ class Logic(unittest.TestCase):
             copilot.S = copilot.Settings({"MEETING_COPILOT_STALE_S": "0"})
             self.assertIsNone(copilot.stale_spoken(late, 0, 5000.0))
             copilot.S = copilot.Settings({"MEETING_COPILOT_STALE_S": "x"})
-            self.assertEqual(copilot.S.stale_s, 20.0)
+            self.assertEqual(copilot.S.stale_s, 45.0)
         finally:
             copilot.S = old
 

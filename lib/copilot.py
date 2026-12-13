@@ -822,10 +822,10 @@ class Settings:
         # the round waits for a fresh line instead, the page says how late the transcript is, and the late lines
         # go to the AI as context only. 0 = answer whatever comes, however late (as before 0.38.0).
         try:
-            self.stale_s = max(0.0, float(g("STALE_S", "20")))
+            self.stale_s = max(0.0, float(g("STALE_S", "45")))
         except ValueError:
-            self.notices.append(f"MEETING_COPILOT_STALE_S is not a number, using 20: {g('STALE_S')}")
-            self.stale_s = 20.0
+            self.notices.append(f"MEETING_COPILOT_STALE_S is not a number, using 45: {g('STALE_S')}")
+            self.stale_s = 45.0
         self.models = []
         for m in g("MODELS", "sonnet,opus,haiku").replace(" ", ",").split(","):
             if not m:
