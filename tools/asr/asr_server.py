@@ -7,6 +7,9 @@ python3 /app/asr_server.py`. Nothing listens on a port. It talks through stdin/s
   in  (stdin): frames of 1 type byte + 4-byte big-endian length + payload
         b"A" audio: the next bytes of the browser's recording (WebM/Opus from MediaRecorder, as it comes)
         b"R" a new recording starts (the next "A" bytes begin with a new WebM header); payload: nothing
+        b"P" raw audio of a channel: 1 byte channel number + 16 kHz mono 16-bit little-endian PCM (the copilot's
+             native capture on the Mac: the call's sound and the microphone, no browser); its lines carry
+             "stream": 1000 + the channel number, one segmenter per channel, one model for all
         b"Q" quit
   out (stdout): one JSON object per line
         {"ready": true, "load_s": 2.1}                       the model is loaded
@@ -251,6 +254,20 @@ def read_pcm(proc: subprocess.Popen, seg: Segmenter, stream: int, pieces: queue.
         pieces.put((stream, last))
 
 
+PCM_STREAM = 1000   # "stream" of a "P" channel's lines: 1000 + its channel number
+
+
+def pcm_samples(data: bytes, left: bytes) -> tuple[array, bytes]:
+    """16-bit little-endian PCM bytes (after what was left over) -> (samples, the odd byte left over)."""
+    data = left + data
+    cut = len(data) - len(data) % 2
+    a = array("h")
+    a.frombytes(data[:cut])
+    if sys.byteorder != "little":
+        a.byteswap()
+    return a, data[cut:]
+
+
 def serve(speakers: bool = False) -> int:
     t = time.time()
     try:
@@ -283,7 +300,7 @@ def serve(speakers: bool = False) -> int:
             if text:
                 out = {"text": text, "t0": round(t0, 2), "t1": round(t1, 2), "stream": stream,
                        "decode_s": round(time.time() - t, 3)}
-                if voices is not None:
+                if voices is not None and stream < PCM_STREAM:   # a native channel already says who speaks
                     try:
                         k = voices.assign(voice_print(ex_sp, samples), len(samples) / RATE)
                         if k is not None:
@@ -295,6 +312,7 @@ def serve(speakers: bool = False) -> int:
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
     proc, reader, stream = None, None, 0
+    channels: dict[int, list] = {}   # "P" channel -> [Segmenter, odd byte left over]
     inp = sys.stdin.buffer
 
     def end_stream():
@@ -314,6 +332,12 @@ def serve(speakers: bool = False) -> int:
         payload = inp.read(n) if n else b""
         if kind == b"Q":
             break
+        if kind == b"P" and payload:
+            ch = channels.setdefault(payload[0], [Segmenter(), b""])
+            a, ch[1] = pcm_samples(payload[1:], ch[1])
+            for piece in ch[0].push(a):
+                pieces.put((PCM_STREAM + payload[0], piece))
+            continue
         if kind == b"R" or (kind == b"A" and proc is None):
             end_stream()
             stream += 1
@@ -328,6 +352,10 @@ def serve(speakers: bool = False) -> int:
                 emit({"error": f"audio decoder: {ex}"})
                 proc = None
     end_stream()
+    for n, (seg, _) in channels.items():
+        last = seg.flush()
+        if last:
+            pieces.put((PCM_STREAM + n, last))
     pieces.put(None)
     worker.join(timeout=30)
     return 0

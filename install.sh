@@ -50,6 +50,10 @@ run mkdir -p "$BIN_DIR"
 run chmod +x "$SRC"
 run ln -sfn "$SRC" "$DEST"
 echo "installed $DEST -> $SRC"
+# the native capture app (call sound + microphone, no page needed); optional: without it the copilot uses Muesli
+if [ "$(uname -s)" = Darwin ] && command -v swiftc >/dev/null 2>&1; then
+  run "$ROOT/tools/capture/build.sh" || echo "note: the capture app was not built; live lines come from Muesli" >&2
+fi
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "note: $BIN_DIR is not on your PATH" ;;
