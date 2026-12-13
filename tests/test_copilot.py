@@ -6501,7 +6501,7 @@ class Live(unittest.TestCase):
         self.assertTrue(st, self.log())
         st = wait_for(lambda: (lambda s: s if s and s["own"]["no_audio"] >= 2 else None)(self.state()), 15)
         self.assertTrue(st, "own transcription on, no audio, and no warning: " + self.log())
-        self.assertIn("no audio from the page", self.log())
+        self.assertTrue(wait_for(lambda: "no audio from the page" in self.log(), 10), self.log())
         self.assertIn(b'id="nosound"', self.request("/")[1])
 
     @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
