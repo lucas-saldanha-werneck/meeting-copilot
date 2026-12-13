@@ -191,6 +191,55 @@ class Logic(unittest.TestCase):
         far = [line(1, "Others", 0, 5, "too old"), line(2, "You", 400, 405, "recent")]
         self.assertNotIn("too old", copilot.transcript(far, 0))
 
+    def test_transcript_puts_late_lines_apart(self):
+        # 12/12 interview: Muesli's lines reached the copilot 26 s to 224 s after they were said
+        lines = [dict(line(1, "Others", 0, 5, "old question"), spoken_at=1000.0),
+                 dict(line(2, "Others", 6, 9, "fresh question"), spoken_at=1190.0),
+                 line(3, "You", 10, 12, "no time known")]
+        t = copilot.transcript(lines, 0, fresh_after=1180.0)
+        self.assertIn(copilot.LATE_HEAD + "\n[00:00] Others: old question", t)
+        self.assertIn("## NEW\n[00:06] Others: fresh question\n[00:10] You: no time known", t)
+        self.assertNotIn("ARRIVED LATE", copilot.transcript(lines, 0))   # no STALE_S: as before
+
+    def test_stale_spoken_holds_only_old_speech(self):
+        old = copilot.S
+        try:
+            copilot.S = copilot.Settings({})
+            self.assertEqual(copilot.S.stale_s, 45.0)
+            late = [{"id": 1, "spoken_at": 900.0}, {"id": 2, "spoken_at": 950.0}]
+            self.assertEqual(copilot.stale_spoken(late, 0, 1000.0), 950.0)    # newest said 50 s ago: wait
+            self.assertIsNone(copilot.stale_spoken(late, 0, 965.0))           # 15 s: answered
+            self.assertIsNone(copilot.stale_spoken(late, 2, 1000.0))          # nothing new
+            # a fresh line (the own transcription, seconds late) among late ones: the round runs
+            self.assertIsNone(copilot.stale_spoken(late + [{"id": 3, "spoken_at": 998.0}], 0, 1000.0))
+            # a line without a known time (fake meeting, a label that is not a clock time): never held on a guess
+            self.assertIsNone(copilot.stale_spoken(late + [{"id": 3, "spoken_at": None}], 0, 1000.0))
+            copilot.S = copilot.Settings({"MEETING_COPILOT_STALE_S": "0"})
+            self.assertIsNone(copilot.stale_spoken(late, 0, 5000.0))
+            copilot.S = copilot.Settings({"MEETING_COPILOT_STALE_S": "x"})
+            self.assertEqual(copilot.S.stale_s, 45.0)
+        finally:
+            copilot.S = old
+
+    def test_stale_hold_waits_then_lets_a_fresh_line_through(self):
+        old_s, old_e = copilot.S, copilot.E
+        try:
+            copilot.S = copilot.Settings({})
+            copilot.E = copilot.State()
+            e = copilot.E
+            e.lines = [{"id": 1, "spoken_at": 900.0}]
+            e.assist_seen = 0
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(copilot.stale_hold(1000.0))
+                self.assertEqual(e.stale_spoken, 900.0)
+                e.lines.append({"id": 2, "spoken_at": 999.0})
+                self.assertFalse(copilot.stale_hold(1001.0))
+                self.assertEqual(e.stale_spoken, 0.0)
+            self.assertIn("100 s late", out.getvalue())
+            self.assertIn("fresh again", out.getvalue())
+        finally:
+            copilot.S, copilot.E = old_s, old_e
+
     def test_fresh_drops_repeats(self):
         shown = [{"text": "Ask who owns the budget."}]
         out = copilot.fresh(["Ask who owns the budget!", "Confirm the date.", "confirm the date",
@@ -6269,7 +6318,10 @@ class Live(unittest.TestCase):
                         MEETING_COPILOT_DB=self.db, MEETING_COPILOT_PORT=str(self.port),
                         MEETING_COPILOT_SESSIONS_DIR=self.sessions,
                         MEETING_COPILOT_POLL_S="0.2", MEETING_COPILOT_ASSIST_S="0.5",
-                        MEETING_COPILOT_DATA_S="0.5", PYTHONIOENCODING="utf-8")
+                        MEETING_COPILOT_DATA_S="0.5", PYTHONIOENCODING="utf-8",
+                        # the fake meeting's labels are elapsed times ("00:01:05"): in the first hour after
+                        # midnight some read as clock times hours old, and the stale guard would hold every round
+                        MEETING_COPILOT_STALE_S="0")
         self.proc = None
         self.out = os.path.join(t, "copilot.log")
         fake_meeting.prepare(copilot.Path(self.db))

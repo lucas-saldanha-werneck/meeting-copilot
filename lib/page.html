@@ -84,6 +84,7 @@
   #aihost.out { color: var(--corr); }
   #silent { display: none; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; }
   #silent > span:first-child { flex: 1 1 20ch; }
+  #lagmsg { display: none; margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; }
   #silentmodels { display: flex; gap: 8px; flex-wrap: wrap; }
   /* Clear, at the end of the header: on the same line when there is room */
   #bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-left: auto; font-size: 13px; }
@@ -139,6 +140,7 @@
   <span id="silentmodels"></span>
 </div>
 
+<div id="lagmsg" role="status"></div>
 <div id="micmsg" role="status"></div>
 <div id="devmsg" role="status"></div>
 
@@ -262,6 +264,7 @@ async function refresh(wait) {
   lookUI(e);
   langUI(e.language, langAt);
   modelUI(e.ai_model);
+  lagUI(e.transcript_lag);
   // MEETING_COPILOT_REMOTE: which machine runs the AI now (this Mac while the server does not answer)
   const rh = document.getElementById("aihost"), rm = e.remote;
   rh.style.display = rm ? "inline-block" : "none";
@@ -921,6 +924,19 @@ function barNote(text, warn) {
   el.textContent = text; el.className = warn ? "warn" : ""; el.style.display = text ? "block" : "none";
   clearTimeout(barTimer);
   if (text) barTimer = setTimeout(() => barNote(""), 6000);
+}
+// ---- the transcript is late: lines that reach the copilot more than transcript_lag.stale_s after they were
+// said are not answered (the suggestions wait for a fresh line); this says so, and how late, instead of cards
+// that answer what was said minutes ago.
+function lagUI(l) {
+  const el = document.getElementById("lagmsg");
+  el.style.display = l && l.show ? "block" : "none";
+  if (!l || !l.show) return;
+  const s = Math.round(l.age || (l.last && l.last.s) || 0);
+  el.textContent = `Transcript ${s} s late: ` + (l.age
+    ? "suggestions wait for fresh speech instead of answering what was said that long ago."
+    : "older lines are kept as context only.") +
+    (l.last && l.last.src === "muesli" ? " Muesli is behind (the Mac is busy)." : "");
 }
 function modelUI(m) {
   const box = document.getElementById("silent");

@@ -56,7 +56,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.37.0"
+__version__ = "0.38.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -817,6 +817,15 @@ class Settings:
         except ValueError:
             self.notices.append(f"MEETING_COPILOT_SILENT_S is not a number, using 120: {g('SILENT_S')}")
             self.silent_s = 120.0
+        # STALE_S: a suggestions round never answers speech said longer ago than this. When the newest new line
+        # reached the copilot that late (Muesli minutes behind on a loaded Mac: 26 s to 224 s in one interview),
+        # the round waits for a fresh line instead, the page says how late the transcript is, and the late lines
+        # go to the AI as context only. 0 = answer whatever comes, however late (as before 0.38.0).
+        try:
+            self.stale_s = max(0.0, float(g("STALE_S", "45")))
+        except ValueError:
+            self.notices.append(f"MEETING_COPILOT_STALE_S is not a number, using 45: {g('STALE_S')}")
+            self.stale_s = 45.0
         self.models = []
         for m in g("MODELS", "sonnet,opus,haiku").replace(" ", ",").split(","):
             if not m:
@@ -1817,6 +1826,10 @@ class State:
         self.rounds: list[dict] = []      # response time of each suggestions round (see record_round)
         self.silent = 0                   # suggestions rounds in a row with new speech and an empty answer
         self.silent_since = 0.0           # when the first of them ran
+        self.stale_spoken = 0.0           # rounds held back: when the newest waiting line was said (0 = not held)
+        self.stale_since = 0.0            # when the rounds started waiting for a fresh line
+        self.stale_held = 0               # rounds held back in this stretch
+        self.lag = None                   # {"s", "at", "src"}: how late the newest line with a known time came
 
     def ai_allowed(self, meeting_id=None) -> bool:
         """May the AI run for this meeting (default: the current one)? Always yes without CONFIRM_AI."""
@@ -1938,6 +1951,14 @@ class State:
                              "silent": self.silent,
                              "silent_min": S.silent_rounds,
                              "show": silent_shown(self, now()) and self.meeting is not None and self.ai_allowed()},
+                "transcript_lag": {
+                    "last": self.lag, "stale_s": S.stale_s,
+                    "held": self.stale_held if self.stale_spoken else 0,
+                    "age": round(now() - self.stale_spoken, 1) if self.stale_spoken else 0,
+                    "show": self.meeting is not None and bool(S.stale_s) and (
+                        bool(self.stale_spoken) or (bool(self.lag) and self.lag["s"] > S.stale_s
+                                                 and now() - self.lag["at"] < 60)),
+                },
                 "now": clock(now()),
             }
 
@@ -2750,16 +2771,31 @@ def recent(lines: list[dict], keep_s: float = WINDOW_S) -> list[dict]:
     return [f for f in lines if f["end"] >= end - keep_s]
 
 
-def transcript(lines: list[dict], seen_until: int) -> str:
+LATE_HEAD = ("## SAID EARLIER, ARRIVED LATE (context only: the conversation has moved on, do not answer or "
+             "suggest a reply to these)")
+
+
+def split_late(new: list[dict], fresh_after: float | None) -> tuple[list[dict], list[dict]]:
+    """(late, fresh): the new lines said before fresh_after (the transcript brought them minutes late) apart from
+    the rest. A line without a known time counts as fresh."""
+    if not fresh_after:
+        return [], new
+    late = [f for f in new if isinstance(f.get("spoken_at"), (int, float)) and f["spoken_at"] < fresh_after]
+    return late, [f for f in new if f not in late]
+
+
+def transcript(lines: list[dict], seen_until: int, fresh_after: float | None = None) -> str:
     if not lines:
         return ""
     window = recent(lines)
     before = [f for f in window if f["id"] <= seen_until]
-    new = [f for f in window if f["id"] > seen_until]
+    late, new = split_late([f for f in window if f["id"] > seen_until], fresh_after)
 
     parts = []
     if before:
         parts.append("## BEFORE (context)\n" + fmt(before))
+    if late:
+        parts.append(LATE_HEAD + "\n" + fmt(late))
     parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
     if any(VOICE_RE.match(f["who"]) for f in window):
         parts.insert(0, VOICES_NOTE)
@@ -3192,7 +3228,7 @@ class AssistSession:
         upto = max((f["id"] for f in lines), default=self.sent_upto)
         if seed:
             return (f"{snap['ctx']}\n\n## ALREADY SHOWN\n" + ("\n".join(f"- {j}" for j in snap["shown"]) or "(nothing)")
-                    + lang_line() + "\n\n" + transcript(lines, snap["seen"])), upto
+                    + lang_line() + "\n\n" + transcript(lines, snap["seen"], snap.get("fresh_after"))), upto
         parts = [now_line()]
         old, sig = tuple(self.goals_sent or ()), tuple(snap["gsig"] or ())
         if sig[:2] != old[:2]:
@@ -3206,7 +3242,9 @@ class AssistSession:
         elif snap.get("clears", 0) != self.clears_sent:   # a Clear since its last turn: no id left to replace
             parts.append("## SAY THIS NOW ON THE USER'S SCREEN (ids for \"replaces\")\n(none: the user cleared the "
                          "screen)")
-        new = recent([f for f in lines if f["id"] > self.sent_upto])
+        late, new = split_late(recent([f for f in lines if f["id"] > self.sent_upto]), snap.get("fresh_after"))
+        if late:
+            parts.append(LATE_HEAD + "\n" + fmt(late))
         parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
         return "\n\n".join(parts), upto
 
@@ -3414,7 +3452,7 @@ def assist_round(queued: float | None = None) -> None:
         ctx = meeting_context(dsnap, say=True)
         goals_sent = [m["text"] for m in E.goals]   # the numbers in the answer refer to this list
         snap = {"lines": lines, "seen": seen, "shown": shown, "say_cards": say_cards, "ctx": ctx, "goals": goals_text(),
-                "clears": E.clears,
+                "clears": E.clears, "fresh_after": now() - S.stale_s if S.stale_s else None,
                 "gsig": (E.goal.strip(), goals_sent, doc_sig(dsnap)), "doc": doc_block(dsnap, say=True)}
         frames_seen = E.frames_seen
         sources = vision_sources()
@@ -3448,7 +3486,7 @@ def assist_round(queued: float | None = None) -> None:
                 r = {}
         else:
             msg = (f"{ctx}\n\n## ALREADY SHOWN\n" + ("\n".join(f"- {j}" for j in shown) or "(nothing)")
-                   + lang_line() + "\n\n" + transcript(lines, seen))
+                   + lang_line() + "\n\n" + transcript(lines, seen, snap["fresh_after"]))
             timing["sent"] = round(_mono() - timing["q"], 2)
             out = run_claude(assist_system(bool(frames)), msg, S.model,
                              schema=SCHEMA_ASSIST, images=frames, timing=timing)
@@ -6654,6 +6692,7 @@ class OwnTranscription:
         self.seq = -1
         self.page_at = 0.0
         self.page_err = ""
+        self.page_warned = False    # "no audio from the page" said in the log for this stretch
         self.restart = False
         self.n_lines = 0
         self.n_dropped = 0          # "first": Muesli lines left out as an own line already covered them
@@ -6831,6 +6870,9 @@ class OwnTranscription:
                 self.stream = None
                 return 409, "restart"
             self.seq, self.page_at, self.page_err = seq, t, ""
+            if self.page_warned:
+                self.page_warned = False
+                print(f"{clock(t)} own transcription: audio from the page again", flush=True)
         eng.feed(data)
         return 200, "ok"
 
@@ -6912,6 +6954,14 @@ class OwnTranscription:
             changed = True
         with self.lock:
             eng = self.engine
+            if self.capture and eng is not None and eng.ready and t - self.page_at > OWN_PAGE_S \
+                    and not self.page_warned:
+                # the capture is on and nothing records: its lines never come (12/12 interview: "First" on for
+                # 6 min and not one own line reached the AI); said once in the log, the page says it all along
+                self.page_warned = True
+                where = f"the {self.device_name}" if self.device else "the page in Chrome on the Mac"
+                print(f"{clock(t)} own transcription: no audio from {where} for {t - self.page_at:.0f} s "
+                      f"(no own lines until it records)", flush=True)
         why = eng.due(t) if eng is not None else ""
         if why:
             self.on_fail(eng, why)
@@ -7706,11 +7756,52 @@ def add_lines(lines: list[dict], t: float) -> None:
             E.last_id = f["id"]
         E.lines.extend(lines)
         E.metrics = compute_metrics(E.lines)
+        said = [f for f in lines if isinstance(f.get("spoken_at"), (int, float))]
+        if said:   # how late the newest line reached the copilot, for the page
+            f = max(said, key=lambda f: f["spoken_at"])
+            E.lag = {"s": round(max(0.0, t - f["spoken_at"]), 1), "at": t, "src": f.get("src") or "muesli"}
     CHANGES.bump()
     try:
         voice_lines(lines, first, t)
     except Exception as ex:   # a spoken question never stops the reading of the transcript
         error(f"spoken question: {ex}")
+
+
+def stale_spoken(lines: list[dict], seen: int, t: float) -> float | None:
+    """When the newest line after `seen` was said, if every new line was said more than STALE_S before t (the
+    round would answer old speech); None when one is fresh, when one has no known time (a fake meeting, a
+    Muesli label that is not a clock time: never held back on a guess), or with STALE_S=0."""
+    if not S.stale_s:
+        return None
+    said = [f.get("spoken_at") for f in lines if f["id"] > seen]
+    if not said or any(not isinstance(x, (int, float)) for x in said):
+        return None
+    newest = max(said)
+    return newest if t - newest > S.stale_s else None
+
+
+def stale_hold(t: float) -> bool:
+    """Should the due suggestions round wait for a fresh line? Keeps the page's notice and the log in step."""
+    changed = False
+    with E.lock:
+        spoken = stale_spoken(E.lines, E.assist_seen, t)
+        if spoken is not None:
+            if not E.stale_spoken:
+                E.stale_since, E.stale_held = t, 0
+                print(f"{clock(t)} transcript {t - spoken:.0f} s late: suggestions wait for a fresh line "
+                      f"(none is answered when said more than {S.stale_s:g} s ago)", flush=True)
+            if spoken != E.stale_spoken:
+                E.stale_held += 1
+                E.stale_spoken = spoken
+                changed = True
+        elif E.stale_spoken:
+            print(f"{clock(t)} transcript fresh again after {t - E.stale_since:.0f} s "
+                  f"({E.stale_held} late batch(es) kept as context only)", flush=True)
+            E.stale_spoken, E.stale_held = 0.0, 0
+            changed = True
+    if changed:
+        CHANGES.bump()
+    return spoken is not None
 
 
 def assist_due(t: float) -> bool:
@@ -7720,7 +7811,8 @@ def assist_due(t: float) -> bool:
     gap = t - E.last_assist
     # after a failed or dropped round, ASSIST_S as before: a fast-failing AI is not retried in a tight loop
     if E.last_id > E.assist_seen and gap >= (max(S.assist_line_s, S.assist_s) if E.assist_failed else S.assist_line_s):
-        return True
+        if not stale_hold(t):
+            return True
     mid = (E.meeting or {}).get("id")
     sources = vision_sources()
     # only a frame the round would really send (current, as for_ai picks them): a stale one never sent would
