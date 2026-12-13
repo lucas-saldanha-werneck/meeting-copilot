@@ -769,7 +769,11 @@ function ownUI(e) {
   }
   if (document.activeElement !== sel) sel.value = o.mode || "auto";
   const st = document.getElementById("ownstat");
-  st.textContent = (o.status || "") + (o.lag ? ` · speech to text ${o.lag.median} s` : "");
+  const nv = e.native || {};
+  st.textContent = (nv.running && nv.connected
+    ? `Call + microphone transcribed live (${nv.engine || "starting"})` + (nv.lag ? ` · ${nv.lag.median} s` : "") + " · "
+    : nv.installed && nv.on && nv.error ? `Native capture: ${nv.error} · ` : "") +
+    (o.status || "") + (o.lag ? ` · speech to text ${o.lag.median} s` : "");
   st.className = /failed|not answering|blocked|could not|open this page|cannot/.test(o.status || "") ? "warn" : "";
   const q = document.getElementById("qword");
   if (!qwBusy && document.activeElement !== q) q.value = o.question_word || "";

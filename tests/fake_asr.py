@@ -28,3 +28,9 @@ while True:
     elif kind == b"A" and payload:
         n += 1
         print(json.dumps({"text": f"own line {n}", "t0": 0.0, "t1": 0.5, "stream": stream}), flush=True)
+    elif kind == b"P" and len(payload) > 1:   # a native capture channel: one line for its first piece
+        ch = payload[0]
+        seen = globals().setdefault("pcm_seen", set())
+        if ch not in seen:
+            seen.add(ch)
+            print(json.dumps({"text": f"native line ch{ch}", "t0": 0.0, "t1": 0.2, "stream": 1000 + ch}), flush=True)

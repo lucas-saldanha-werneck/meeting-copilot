@@ -362,6 +362,12 @@
 #MEETING_COPILOT_DEEPGRAM_KEY_FILE=
 # multi (mixed languages) or a code like pt-BR. Default: multi.
 #MEETING_COPILOT_DEEPGRAM_LANGUAGE=multi
+# Native capture: the call's sound and your microphone, recorded by the small
+# app install.sh builds (Meeting Copilot Capture.app) and transcribed off the Mac
+# live, no page needed. 0: off. Engine: Deepgram (default) or Parakeet first.
+#MEETING_COPILOT_NATIVE_CAPTURE=1
+#MEETING_COPILOT_CAPTURE_APP=~/Applications/Meeting Copilot Capture.app
+#MEETING_COPILOT_CAPTURE_ENGINE=Deepgram
 # The Deepgram live endpoint (for a proxy or a test server). Default: wss://api.deepgram.com/v1/listen
 #MEETING_COPILOT_DEEPGRAM_URL=
 # Most often a changed picture is looked at by the AI in Look mode, seconds (at least 3).

@@ -240,6 +240,24 @@ class Logic(unittest.TestCase):
         finally:
             copilot.S, copilot.E = old_s, old_e
 
+    def test_deepgram_pcm_url(self):
+        old = copilot.S
+        try:
+            copilot.S = copilot.Settings({})
+            eng = copilot.DeepgramEngine.__new__(copilot.DeepgramEngine)
+            eng.pcm = True
+            self.assertIn("encoding=linear16&sample_rate=16000&channels=1", eng.url())
+            self.assertNotIn("diarize", eng.url())
+            eng.pcm = False
+            self.assertNotIn("encoding", eng.url())
+            self.assertEqual(copilot.S.capture_engine, "Deepgram")
+            self.assertTrue(copilot.S.native_capture)
+            self.assertEqual(copilot.Settings({"MEETING_COPILOT_CAPTURE_ENGINE": "parakeet"}).capture_engine,
+                             "Parakeet")
+            self.assertFalse(copilot.Settings({"MEETING_COPILOT_NATIVE_CAPTURE": "0"}).native_capture)
+        finally:
+            copilot.S = old
+
     def test_fresh_drops_repeats(self):
         shown = [{"text": "Ask who owns the budget."}]
         out = copilot.fresh(["Ask who owns the budget!", "Confirm the date.", "confirm the date",
@@ -6445,6 +6463,39 @@ class Live(unittest.TestCase):
         with open(os.path.join(self.t, "data", "meeting-copilot", "page-settings.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["own_mode"], "off")
 
+    @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
+    def test_native_capture_both_sides_without_a_page(self):
+        """0.39.0: a live meeting starts the capture app (fake), its call channel comes in as "Others" and its
+        microphone as "You", marked "native", with no page recording; the page's own capture stays off."""
+        asr = shlex.join([PY, os.path.join(ROOT, "tests", "fake_asr.py")])
+        self.start(MEETING_COPILOT_ASR=asr, MEETING_COPILOT_CAPTURE_ENGINE="Parakeet",
+                   MEETING_COPILOT_CAPTURE_APP=os.path.join(ROOT, "tests", "fake_capture.py"),
+                   MEETING_COPILOT_CONFIRM_AI="1")
+        self.speak()
+        st = wait_for(lambda: (lambda s: s if s and len([f for f in s["lines"] if f.get("src") == "native"]) >= 2
+                               else None)(self.state()), 20)
+        self.assertTrue(st, self.log())
+        native = {f["who"]: f["text"] for f in st["lines"] if f.get("src") == "native"}
+        self.assertEqual(native, {"Others": "native line ch0", "You": "native line ch1"})
+        self.assertTrue(st["native"]["running"] and st["native"]["connected"], st["native"])
+        self.assertEqual(st["native"]["engine"], "Parakeet")
+        self.assertIn("system audio on", " ".join(st["native"]["info"]))
+        self.assertFalse(st["own"]["capture"])
+        self.assertLess(st["native"]["lag"]["median"], 5)
+
+    @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
+    def test_native_capture_error_is_shown_and_muesli_goes_on(self):
+        asr = shlex.join([PY, os.path.join(ROOT, "tests", "fake_asr.py")])
+        self.start(MEETING_COPILOT_ASR=asr, MEETING_COPILOT_CAPTURE_ENGINE="Parakeet", FAKE_CAPTURE_FAIL="1",
+                   MEETING_COPILOT_CAPTURE_APP=os.path.join(ROOT, "tests", "fake_capture.py"))
+        self.speak()
+        st = wait_for(lambda: (lambda s: s if s and "System Audio Recording" in s["native"]["error"]
+                               and not s["native"]["running"] else None)(self.state()), 20)
+        self.assertTrue(st, self.log())
+        st = wait_for(lambda: (lambda s: s if s and any(not f.get("src") for f in s["lines"]) else None)(
+            self.state()), 20)
+        self.assertTrue(st, self.log())   # Muesli's lines still come in
+
     # -------------------------------------------------------------- with the fake claude
 
     @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
@@ -8940,6 +8991,14 @@ class Segmenter(unittest.TestCase):
         n = int(seconds * asr_server.RATE)
         amp = 3000 if loud else 20
         return array("h", (int(amp * math.sin(i / 3.0)) for i in range(n)))
+
+    def test_pcm_samples_keep_an_odd_byte(self):
+        # 0.39.0: raw PCM of a native capture channel may split a sample between two frames
+        a, left = asr_server.pcm_samples(b"\x01\x00\x02", b"")
+        self.assertEqual((list(a), left), ([1], b"\x02"))
+        a, left = asr_server.pcm_samples(b"\x00", left)
+        self.assertEqual((list(a), left), ([2], b""))
+        self.assertEqual(asr_server.PCM_STREAM, copilot.PCM_STREAM)
 
     def run_seg(self, parts):
         seg, out = asr_server.Segmenter(), []

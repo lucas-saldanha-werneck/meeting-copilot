@@ -703,6 +703,33 @@ image is about 1.6 GB with the model). It has no network, a 1.6 GB memory cap (`
 there (the copilot runs it every 10 min while nothing records, for `backup ready`); `--file x.wav` transcribes a
 file in the same pieces.
 
+## Native capture (both sides, live, no page)
+
+Muesli writes each line only after its own transcription on the Mac, and on a busy Mac that falls minutes behind
+(one interview: 26 s at the start, 224 s after 18 minutes, the Whisper model starved of CPU). The native capture
+skips it: a small app, `Meeting Copilot Capture.app` (built from `tools/capture/mc-capture.swift` by `install.sh`
+into `~/Applications`), taps the sound the Mac plays (the call: the other people) and the microphone (you), and
+sends 16 kHz PCM to the copilot through a private Unix socket. The copilot streams each channel off the Mac to
+`MEETING_COPILOT_CAPTURE_ENGINE` (`Deepgram`, the default, or `Parakeet` on your server, one process for both
+channels; the other is the reserve). Lines come in as "Others" and "You", marked `native`; while it runs, a Muesli
+line only fills what it missed, and the page's own microphone capture stays off. Nothing is transcribed on the Mac.
+
+Measured on that interview's recording replayed in real time (180 s): Deepgram 0.14 s median from the end of the
+words to the line (0.79 s p90), Parakeet on a 4-CPU server 1.0 s (1.4 s p90). Mac CPU for the streaming: about 1%
+of one core with Deepgram (the capture app itself is not in that number).
+
+It starts by itself with each live Muesli meeting when the app is installed and an engine is set up (a Deepgram
+key, or `MEETING_COPILOT_ASR`). macOS asks once for the app's two permissions: **System Audio Recording** and
+**Microphone** (System Settings > Privacy & Security). Run it once before a real meeting so the questions do not
+come up during one: `"$HOME/Applications/Meeting Copilot Capture.app/Contents/MacOS/mc-capture" --socket - --seconds 3 > /dev/null`
+(or open the app). A rebuild with a changed source asks again (the permission belongs to the app's signature).
+
+| Variable | Default | |
+|---|---|---|
+| `MEETING_COPILOT_NATIVE_CAPTURE` | `1` | `0`: never start the capture app |
+| `MEETING_COPILOT_CAPTURE_APP` | `~/Applications/Meeting Copilot Capture.app` | where the app is |
+| `MEETING_COPILOT_CAPTURE_ENGINE` | `Deepgram` | `Deepgram` or `Parakeet` first; the other is the reserve |
+
 ## Open microphone (keep Muesli's microphone in use)
 
 Muesli warns "signal lost" (and a future auto-stop could end the recording) when no app uses the microphone. With
