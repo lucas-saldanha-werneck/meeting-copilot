@@ -660,6 +660,13 @@ How it works:
   page needs a secure address (the LAN `https://` address or a tunnel, as for the camera). A phone that is itself
   in a call cannot record: iOS gives the microphone to the call. One page records at a time; the button on any
   page shows which one. In iOS/iPadOS Safari recording needs version 18.4 or later (WebM/Opus).
+- **The page asks for it.** An iPad or iPhone page opened during a live meeting, with no device microphone on,
+  shows a bar on top: *Meeting live: tap here to turn on this iPad's microphone* (*Not now* hides it for that
+  meeting). And on every page, when the transcript is more than 20 s late and no device microphone is on:
+  *Muesli 26 s late — tap to use the iPad's microphone*. The tap itself opens the microphone, so Safari needs no
+  second tap (only its own Allow, the first time). The bar goes away once a device microphone is on or the
+  transcript catches up. The log says when a page asked, when a device microphone was turned on or off (device
+  and page id), when its first audio came, and when the browser blocked it.
 - **Voices told apart by sound.** One microphone for the whole room hears everyone as one speaker. With
   `MEETING_COPILOT_OWN_SPEAKERS=1` (the default) the server gives each piece of speech a voice print (a 26 MB model,
   about 0.1 s per piece on one core, about 100-150 MB more memory while it records) and groups the pieces by voice:

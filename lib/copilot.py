@@ -57,7 +57,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.39.0"
+__version__ = "0.40.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1848,6 +1848,15 @@ class State:
         self.stale_held = 0               # rounds held back in this stretch
         self.lag = None                   # {"s", "at", "src"}: how late the newest line with a known time came
 
+    def behind(self, t: float) -> int:
+        """How late the transcript is now, in whole seconds: the waiting speech's age while the suggestions hold
+        back, else how late the newest line came (if it came in the last minute). 0 = not known or on time.
+        Call with the lock held."""
+        s = t - self.stale_spoken if self.stale_spoken else 0.0
+        if self.lag and t - self.lag["at"] < 60:
+            s = max(s, self.lag["s"])
+        return int(round(s)) if self.meeting is not None else 0
+
     def ai_allowed(self, meeting_id=None) -> bool:
         """May the AI run for this meeting (default: the current one)? Always yes without CONFIRM_AI."""
         if not S.confirm_ai:
@@ -1970,7 +1979,7 @@ class State:
                              "silent_min": S.silent_rounds,
                              "show": silent_shown(self, now()) and self.meeting is not None and self.ai_allowed()},
                 "transcript_lag": {
-                    "last": self.lag, "stale_s": S.stale_s,
+                    "last": self.lag, "stale_s": S.stale_s, "behind": self.behind(now()), "ask_s": DEVMIC_ASK_S,
                     "held": self.stale_held if self.stale_spoken else 0,
                     "age": round(now() - self.stale_spoken, 1) if self.stale_spoken else 0,
                     "show": self.meeting is not None and bool(S.stale_s) and (
@@ -5896,6 +5905,7 @@ OWN_BUFFER_S = 180.0       # own lines kept aside while Muesli writes, to fill t
 OWN_HOLD_S = 60.0          # auto: the capture goes on this long after Muesli writes again (it may stop again)
 OWN_PAGE_S = 8.0           # capturing and no audio from the page on the Mac for this long: say it is not open
 OWN_DEVICE_GONE_S = 90.0   # no audio from the device that turned its microphone on for this long: it is off
+DEVMIC_ASK_S = 20          # the transcript this late: every page asks to turn this device's microphone on
 OWN_READY_S = 90.0         # the transcription server must load its model within this
 OWN_ERRORS = 2             # Muesli read errors in a row that count as "Muesli stopped"
 OWN_CHECK_S = 600.0        # how often the server is checked (`--check`) while nothing captures
@@ -6736,6 +6746,8 @@ class OwnTranscription:
         self.last_voice: int | None = None
         self.device = ""            # the page (its id) on another device that records its own microphone
         self.device_name = ""
+        self.device_heard = False   # its first audio reached the copilot (said once in the log)
+        self.err_said = ""          # the page error last said in the log (said once per stretch)
 
     def first(self) -> bool:
         """Own lines first, Muesli's only in the gaps? Call with the lock held."""
@@ -6747,16 +6759,18 @@ class OwnTranscription:
         with self.lock:
             if not on:
                 if self.device and (not page or page == self.device):
-                    print(f"{clock(now())} own transcription: microphone of the {self.device_name} turned off", flush=True)
+                    print(f"{clock(now())} own transcription: microphone of the {self.device_name} turned off "
+                          f"(page {self.device}" + ("" if self.device_heard else ", no audio had come") + ")",
+                          flush=True)
                     self.device, self.device_name, self.stream, self.page_err = "", "", None, ""
                 return True
             if mid is None or mid != self.meeting or (E.meeting or {}).get("id") != mid or not own_engines():
                 return False
             if page != self.device:
-                self.device, self.device_name = page, name
+                self.device, self.device_name, self.device_heard, self.err_said = page, name, False, ""
                 self.stream, self.seq, self.page_at, self.page_err = None, -1, now(), ""
-                print(f"{clock(now())} own transcription: microphone of the {name} turned on (its lines first)",
-                      flush=True)
+                print(f"{clock(now())} own transcription: microphone of the {name} turned on (page {page}, "
+                      "its lines first)", flush=True)
         CHANGES.bump()
         return True
 
@@ -6914,6 +6928,10 @@ class OwnTranscription:
             if self.page_warned:
                 self.page_warned = False
                 print(f"{clock(t)} own transcription: audio from the page again", flush=True)
+            if self.device and not self.device_heard:
+                self.device_heard = True
+                print(f"{clock(t)} own transcription: first audio from the {self.device_name}'s microphone "
+                      f"(page {self.device}, {eng.name})", flush=True)
         eng.feed(data)
         return 200, "ok"
 
@@ -6921,6 +6939,11 @@ class OwnTranscription:
         with self.lock:
             if self.capture:
                 self.page_err, self.page_at = err, now()
+                if err != self.err_said:
+                    self.err_said = err
+                    who = f"the {self.device_name}" if self.device else "the page on the Mac"
+                    print(f"{clock(now())} own transcription: {who} could not open its microphone ("
+                          + ("blocked in the browser" if err == "denied" else "error") + ")", flush=True)
 
     # -- the decision, about once a second
     def tick(self, t: float) -> None:
@@ -6945,7 +6968,7 @@ class OwnTranscription:
             if self.device and t - self.page_at > OWN_DEVICE_GONE_S:
                 # the device's page went away (closed, asleep, reloaded): the Mac's page may record again
                 print(f"{clock(t)} own transcription: no audio from the {self.device_name} for "
-                      f"{OWN_DEVICE_GONE_S:g} s, its microphone is off", flush=True)
+                      f"{OWN_DEVICE_GONE_S:g} s, its microphone is off (page {self.device})", flush=True)
                 self.device, self.device_name, self.stream, self.page_err = "", "", None, ""
                 changed = True
             device = bool(self.device) and bool(engines)
@@ -9371,6 +9394,20 @@ class Page(BaseHTTPRequestHandler):
             # {"device": true, "page": <id>, "name": "iPad", "meeting": <id shown>}: this page (on any device)
             # records its own microphone for the live meeting, and its lines go first; {"device": false}: off.
             # {"error": "denied" | "error"}: the recording page could not open the microphone for the capture
+            # {"asked": "start" | "late", "page", "name", "behind": s}: a page showed the ask to turn its
+            # microphone on (said in the log, so a meeting where it was not used shows it was asked)
+            if "asked" in body:
+                kind, page, name, late = body.get("asked"), body.get("page"), body.get("name"), body.get("behind")
+                if kind not in ("start", "late") or not (isinstance(page, str)
+                                                         and re.fullmatch(r"[A-Za-z0-9]{1,32}", page)):
+                    return self._send(400, b"asked", "text/plain")
+                name = name if isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z ]{0,19}", name) else "device"
+                late = int(late) if isinstance(late, (int, float)) and not isinstance(late, bool) \
+                    and 0 <= late < 100000 else 0
+                print(f"{clock(now())} own transcription: the {name} page asks to turn its microphone on ("
+                      + (f"transcript {late} s late" if kind == "late" else "meeting live, no device microphone")
+                      + f", page {page})", flush=True)
+                return self._json(200, {"ok": True})
             if "device" in body:
                 page, name = body.get("page"), body.get("name")
                 mid = body.get("meeting")

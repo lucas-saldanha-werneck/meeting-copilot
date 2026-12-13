@@ -89,6 +89,11 @@
   #selftest span { padding: 3px 8px; border-radius: 999px; border: 1px solid var(--dim); color: var(--dim); }
   #selftest span.ok { border-color: #1e8e3e; color: #1e8e3e; }
   #selftest span.bad { border-color: #b3261e; background: #b3261e; color: #fff; }
+  /* the ask to turn this device's microphone on: a big bar on top, one tap does it */
+  #devask { display: none; position: sticky; top: 0; z-index: 20; gap: 8px; align-items: stretch; padding: 8px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  #devaskgo { flex: 1; min-height: 56px; padding: 10px 14px; border-radius: 10px; background: var(--corr); color: #1a1000; font-size: 18px; font-weight: 700; text-align: left; }
+  #devaskgo:disabled { opacity: .7; }
+  #devaskno { min-height: 56px; background: var(--card); color: var(--dim); }
   #lagmsg { display: none; margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--corr); border-radius: 10px; background: var(--card); color: var(--corr); font-size: 13px; }
   #silentmodels { display: flex; gap: 8px; flex-wrap: wrap; }
   /* Clear, at the end of the header: on the same line when there is room */
@@ -117,6 +122,10 @@
 </style>
 </head>
 <body>
+<div id="devask" role="alert">
+  <button id="devaskgo" type="button"></button>
+  <button id="devaskno" type="button" title="Do not ask again in this meeting (it still asks when the transcript is late)">Not now</button>
+</div>
 <header>
   <h1>Meeting Copilot</h1>
   <span id="status" class="pill">…</span>
@@ -676,7 +685,10 @@ window.addEventListener("pagehide", camHide);
 // ---- own transcription: while the copilot asks for it (own.capture), the page on the Mac records the Mac's
 // microphone (MediaRecorder, WebM/Opus, no AudioContext) and sends a piece every half second, in order, to
 // POST /own/audio. A 409 "restart" starts a new recording (a piece was lost, or another engine took over).
-const own = { stream: null, rec: null, id: "", seq: 0, start: 0, busy: false, denied: false, retryAt: 0, chain: Promise.resolve() };
+const own = { stream: null, rec: null, id: "", seq: 0, start: 0, busy: false, denied: false, retryAt: 0, chain: Promise.resolve(),
+  pre: null, preAt: 0 };   // pre: the microphone opened in the tap on "use this device's microphone", until the capture takes it
+const OWN_AUDIO = { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
+function ownPreStop() { if (own.pre) own.pre.getTracks().forEach(t => t.stop()); own.pre = null; }
 function ownStop() {
   own.id = "";
   if (own.rec && own.rec.state !== "inactive") { try { own.rec.stop(); } catch {} }
@@ -714,7 +726,8 @@ async function ownOpen() {
   own.busy = true;
   try {
     if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)) throw new Error("no microphone recording in this page");
-    const s = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    const s = own.pre || await navigator.mediaDevices.getUserMedia(OWN_AUDIO);
+    own.pre = null;
     if (!(last.own || {}).capture) s.getTracks().forEach(t => t.stop());
     else {
       own.stream = s;
@@ -754,17 +767,72 @@ function devMicUI(e) {
   t.textContent = text;
   t.className = mine && /failed|not answering|blocked|could not|no audio/.test(text) ? "warn" : "";
 }
-document.getElementById("devmic").onclick = async () => {
-  const o = last.own || {}, on = !(o.device && o.device === pageId);
-  if (on) { own.denied = false; own.retryAt = 0; }
+// on: the microphone is opened inside the tap itself, so Safari asks for it (or, once allowed, starts) with no
+// second tap; the recording then takes that stream when the copilot asks for it
+async function devMicSet(on) {
+  if (on) {
+    own.denied = false; own.retryAt = 0;
+    if (!own.stream && !own.pre && camSecure && window.MediaRecorder) {
+      try { own.pre = await navigator.mediaDevices.getUserMedia(OWN_AUDIO); own.preAt = Date.now(); } catch {}
+    }
+  } else ownPreStop();
   let ok = false;
   try { ok = (await post("/own", { device: on, page: pageId, name: deviceName, meeting: last.meeting ? last.meeting.id : null })).ok; } catch {}
-  if (!ok) {
+  if (!ok) ownPreStop();
+  await refresh();
+  return ok;
+}
+document.getElementById("devmic").onclick = async () => {
+  const o = last.own || {};
+  if (!await devMicSet(!(o.device && o.device === pageId))) {
     devMsg = "did not work, try again";
     document.getElementById("devmic").textContent = devMsg;
     setTimeout(() => devMsg = "", 2500);
   }
-  refresh();
+};
+// ---- the ask on top of the page: (1) a meeting is live on an iPad or iPhone and no device microphone is on:
+// "turn on this device's microphone" (Not now hides it for this meeting); (2) any page, the transcript more than
+// transcript_lag.ask_s late and no device microphone on: "Muesli N s late, tap to use this device's microphone".
+// Gone when a device microphone is on or the transcript catches up. Each ask shown goes to the Mac's log.
+const askDev = deviceName === "iPad" || deviceName === "iPhone";
+const ask = { busy: false, msg: "", said: {} };
+function devAskKind(e) {
+  const o = e.own || {}, l = e.transcript_lag || {};
+  if (!devMicPossible(e) || o.device || own.pre) return "";
+  if (l.ask_s && l.behind > l.ask_s) return "late";
+  const mid = e.meeting ? e.meeting.id : "";
+  return askDev && sessionStorage.getItem("devAskNo") !== String(mid) ? "start" : "";
+}
+function devAskUI(e) {
+  const el = document.getElementById("devask"), go = document.getElementById("devaskgo");
+  const kind = ask.busy ? "busy" : devAskKind(e), l = e.transcript_lag || {};
+  el.style.display = kind ? "flex" : "none";
+  document.getElementById("devaskno").style.display = kind === "start" ? "" : "none";
+  go.disabled = ask.busy;
+  if (!kind || kind === "busy") return;
+  const who = l.last && l.last.src && l.last.src !== "muesli" ? "Transcript" : "Muesli";
+  go.textContent = ask.msg || (kind === "late"
+    ? `${who} ${l.behind} s late — tap to use the ${deviceName}'s microphone`
+    : `Meeting live: tap here to turn on this ${deviceName}'s microphone (its lines come in seconds; Muesli is often late)`);
+  // said in the Mac's log once per meeting (the late ask again after 5 minutes)
+  const key = kind + ":" + (e.meeting ? e.meeting.id : "");
+  if (!ask.said[key] || (kind === "late" && Date.now() - ask.said[key] > 300000)) {
+    ask.said[key] = Date.now();
+    post("/own", { asked: kind, page: pageId, name: deviceName, behind: l.behind || 0 }, true).catch(() => {});
+  }
+}
+document.getElementById("devaskgo").onclick = async () => {
+  if (ask.busy) return;
+  ask.busy = true; ask.msg = ""; devAskUI(last);
+  document.getElementById("devaskgo").textContent = `Turning on the ${deviceName}'s microphone…`;
+  const ok = await devMicSet(true);
+  ask.busy = false;
+  if (!ok) { ask.msg = "Did not work — tap to try again"; setTimeout(() => { ask.msg = ""; devAskUI(last); }, 4000); }
+  devAskUI(last);
+};
+document.getElementById("devaskno").onclick = () => {
+  sessionStorage.setItem("devAskNo", String(last.meeting ? last.meeting.id : ""));
+  devAskUI(last);
 };
 let qwBusy = false;
 function ownUI(e) {
@@ -787,10 +855,16 @@ function ownUI(e) {
   if (!qwBusy && document.activeElement !== q) q.value = o.question_word || "";
   q.placeholder = o.question_word_default ? `default: ${o.question_word_default}` : "off";
   devMicUI(e);
+  devAskUI(e);
   // the page that records, only while the copilot asks for it: the device that turned its microphone on, else
   // the page on the Mac
   const mine = o.device ? o.device === pageId : onMac;
-  if (!(o.capture && mine)) { if (own.stream || own.rec) ownStop(); own.denied = false; own.retryAt = 0; return; }
+  if (!(o.capture && mine)) {
+    if (own.stream || own.rec) ownStop();
+    own.denied = false; own.retryAt = 0;
+    if (own.pre && Date.now() - own.preAt > 20000) ownPreStop();   // opened in a tap, never taken: let it go
+    return;
+  }
   if (!own.stream && !own.busy && !own.denied && Date.now() >= own.retryAt) ownOpen();
 }
 // ---- meeting doc: the list comes from /docs (read when the list is opened or the folder changes); /state says

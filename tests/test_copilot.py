@@ -6144,6 +6144,20 @@ class RemoteAI(unittest.TestCase):
         self.assertIn("if (++sw.fails >= 3) screenWake(false)", page)   # copilot gone: stop holding the screen
         self.assertIn("if (sw.tap && !user) return", page)   # refused: only a touch or the page coming back asks again
 
+    def test_page_asks_to_turn_the_device_microphone_on(self):
+        with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
+            page = f.read()
+        body = page[page.index("<body>"):]
+        self.assertLess(body.index('id="devask"'), body.index("<header>"))   # on top of everything
+        self.assertIn("l.ask_s && l.behind > l.ask_s", page)                 # late: on every page
+        self.assertIn('askDev && sessionStorage.getItem("devAskNo")', page)  # start: iPad/iPhone, until Not now
+        self.assertIn("if (!devMicPossible(e) || o.device || own.pre) return", page)   # a device mic on: gone
+        self.assertIn("s late — tap to use the ${deviceName}'s microphone", page)
+        # the tap opens the microphone itself (Safari: one tap), and the recording takes that stream
+        self.assertIn("own.pre = await navigator.mediaDevices.getUserMedia(OWN_AUDIO)", page)
+        self.assertIn("const s = own.pre || await navigator.mediaDevices.getUserMedia(OWN_AUDIO)", page)
+        self.assertIn('post("/own", { asked: kind', page)
+
     def test_page_has_the_say_this_wide_button(self):
         with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
             page = f.read()
@@ -6458,6 +6472,17 @@ class Live(unittest.TestCase):
         self.assertEqual(self.post("/settings", {"own_mode": "off", "question_word": "Question"}), 200)
         st = wait_for(lambda: (lambda s: s if s and not s["own"]["capture"] else None)(self.state()), 10)
         self.assertTrue(st, self.log())
+        # 0.40.0: the page's ask to turn its microphone on goes to the log; the state says how late and when to ask
+        self.assertEqual(st["transcript_lag"]["ask_s"], copilot.DEVMIC_ASK_S)
+        self.assertIsInstance(st["transcript_lag"]["behind"], int)
+        self.assertEqual(self.post("/own", {"asked": "late", "page": "pg1", "name": "iPad", "behind": 26}), 200)
+        self.assertEqual(self.post("/own", {"asked": "start", "page": "pg1", "name": "<b>"}), 200)
+        self.assertEqual(self.post("/own", {"asked": "sometimes", "page": "pg1"}), 400)
+        self.assertEqual(self.post("/own", {"asked": "late", "page": "a/b"}), 400)
+        self.assertTrue(wait_for(lambda: "the iPad page asks to turn its microphone on (transcript 26 s late, page pg1)"
+                                 in self.log(), 5), self.log())
+        self.assertIn("the device page asks to turn its microphone on (meeting live, no device microphone, page pg1)",
+                      self.log())
         self.assertEqual((st["own"]["mode"], st["own"]["question_word"]), ("off", "Question"))
         self.assertEqual(self.request(f"/own/audio?stream=abc&seq=1&start={start}", b"webm", audio)[0], 409)
         with open(os.path.join(self.t, "data", "meeting-copilot", "page-settings.json"), encoding="utf-8") as f:
@@ -8509,6 +8534,38 @@ class OwnTranscription(unittest.TestCase):
         self.assertTrue(self.own.set_device("pg1", "", False, None))
         self.at(1)
         self.assertFalse(self.own.capture)                                        # auto, Muesli writing: off
+
+    def test_device_microphone_on_first_audio_and_off_are_logged(self):
+        # 0.40.0: the log says which device and page turned its microphone on, when its first audio came, and off
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.own.set_device("pg1", "iPad", True, 7))
+            self.at(1)
+            self.at(1)
+            self.own.audio("abc", 0, self.t * 1000, b"x", "pg1")
+            self.own.audio("abc", 1, self.t * 1000, b"y", "pg1")
+            self.own.page_error("denied")
+            self.own.page_error("denied")
+            self.assertTrue(self.own.set_device("pg1", "", False, None))
+        log = out.getvalue()
+        self.assertIn("microphone of the iPad turned on (page pg1, its lines first)", log)
+        self.assertEqual(log.count("first audio from the iPad's microphone (page pg1, "), 1)
+        self.assertEqual(log.count("the iPad could not open its microphone (blocked in the browser)"), 1)
+        self.assertIn("microphone of the iPad turned off (page pg1)", log)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.own.set_device("pg2", "iPhone", True, 7))
+            self.assertTrue(self.own.set_device("pg2", "", False, None))
+        self.assertIn("microphone of the iPhone turned off (page pg2, no audio had come)", out.getvalue())
+
+    def test_transcript_behind_for_the_microphone_ask(self):
+        e = copilot.E
+        self.assertEqual(e.public()["transcript_lag"]["behind"], 0)
+        e.lag = {"s": 26.4, "at": self.t - 5, "src": "muesli"}
+        self.assertEqual(e.public()["transcript_lag"]["behind"], 26)
+        e.stale_spoken = self.t - 80                       # held back: the waiting speech's age counts
+        self.assertEqual(e.public()["transcript_lag"]["behind"], 80)
+        e.stale_spoken, e.lag["at"] = 0.0, self.t - 61       # an old measure no longer counts
+        self.assertEqual(e.public()["transcript_lag"]["behind"], 0)
+        self.assertEqual(e.public()["transcript_lag"]["ask_s"], 20)
 
     def test_device_that_goes_away_lets_go_and_works_with_the_setting_off(self):
         copilot.S.own_mode = "off"
