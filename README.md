@@ -20,8 +20,9 @@ A live meeting copilot for macOS. While a meeting is recording in the [Muesli](h
   Corrections, Relevant facts, Look answers) and the transcript lines off the page, on every device, also
   after a reload (the transcript lines come back if the copilot restarts or Muesli pauses and resumes the meeting); what comes later shows as usual. The AI forgets them too: a fresh AI starts with only
   the goals, the meeting doc and what is said after the Clear, so one recording can cover two meetings in a row
-  without mixing them. One thing stays until a new recording starts: a line that forbids AI help in that meeting
-  ("avoid using AI tools"). Nothing is deleted: the saved session, the log and the
+  without mixing them. If a line that forbids AI help was heard
+  ("avoid using AI tools"), the page shows it and asks whether that part is over: OK makes the AI forget the rule
+  too, Cancel keeps it and clears the rest. Nothing is deleted: the saved session, the log and the
   meeting notes keep every item. It only clears when you tap it.
 
 The AI runs through `claude -p` (Claude Code), so it uses your Claude Code login. Suggestions about every 25 s, fact search about every 45 s (with a TypeSafe key an answer takes about 1-5 s instead of 10-19 s: see [Fast fact search](#fast-fact-search)).

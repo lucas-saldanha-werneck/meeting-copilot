@@ -1100,12 +1100,15 @@ document.getElementById("clear").onclick = async () => {
   if (clearBusy) return;
   // a stray tap mid-meeting would wipe the screen on every device: ask first
   if (!confirm("Clear the cards and lines on every device, and make the AI forget them? The saved session and the notes keep them.")) return;
+  // a line against AI help was heard: only the user knows if that part of the meeting is over
+  const lift = !!last.ai_rule && confirm(`This was said: "${last.ai_rule}"\n\nIs that part over, and may AI be used now?` +
+    `\n\nOK: the AI forgets this rule too.\nCancel: the rule stays, everything else is cleared.`);
   clearBusy = true;
   const b = document.getElementById("clear");
   b.disabled = true;
   let ok = false;
   try {
-    const r = await post("/clear", {});
+    const r = await post("/clear", { lift_rule: lift });
     if (r.status === 401) { location.reload(); return; }   // logged out: the login page asks for a code
     ok = r.ok;
   } catch {}

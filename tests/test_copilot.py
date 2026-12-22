@@ -378,6 +378,11 @@ class Logic(unittest.TestCase):
         ctx = copilot.meeting_context()
         self.assertIn(rule, ctx)
         self.assertNotIn("Acme", ctx)
+        self.assertEqual(e.public()["ai_rule"], rule)
+        with contextlib.redirect_stdout(io.StringIO()):
+            e.clear_screen(lift_rule=True)                            # the user: that part is over
+        self.assertNotIn("RULES OF THIS MEETING", copilot.meeting_context())
+        self.assertEqual(e.public()["ai_rule"], "")
         e.lines.append({"id": 3, "who": "Others", "text": "Second meeting.", "start": 9.0, "end": 10.0})
         self.assertEqual([f["id"] for f in e.ai_lines()], [3])
         copilot.apply_say(["Fix the launch date."], 2.0)              # a cleared card holds nothing back
@@ -389,7 +394,8 @@ class Logic(unittest.TestCase):
         for s in ("AI tools are not allowed in this interview.", "Não use inteligência artificial.",
                   "avoid using external tools, including AI agents"):
             self.assertTrue(copilot.AI_RULE_RE.search(s), s)
-        for s in ("We build AI agents for clients.", "I said the main plan is ready.", "Do not wait for me."):
+        for s in ("We build AI agents for clients.", "We don't use AI here.", "A gente não usa IA aqui.",
+                  "We did it without AI.", "I said the main plan is ready.", "Do not wait for me."):
             self.assertFalse(copilot.AI_RULE_RE.search(s), s)
 
     def test_shown_say_items_carry_ids_even_from_a_saved_session(self):
@@ -6214,7 +6220,7 @@ class RemoteAI(unittest.TestCase):
         self.assertIn('post("/model", { from: m.current, to })', page)
         self.assertIn("if (modelBusy || !m.current || to === m.current) return", page)   # no double switch
         self.assertIn('<button id="clear"', page)
-        self.assertIn('post("/clear", {})', page)
+        self.assertIn('post("/clear", { lift_rule: lift })', page)
 
     def test_page_has_the_language_and_model_in_the_settings(self):
         with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
@@ -6535,7 +6541,8 @@ class Live(unittest.TestCase):
         self.start(MEETING_COPILOT_ASR=asr, MEETING_COPILOT_CAPTURE_ENGINE="Parakeet",
                    MEETING_COPILOT_CAPTURE_APP=os.path.join(ROOT, "tests", "fake_capture.py"),
                    MEETING_COPILOT_CONFIRM_AI="1")
-        self.speak()
+        # no Muesli lines here: the page state has the last 8 lines only, and the script's 10 landing after the
+        # two native ones pushed them out (a random failure)
         st = wait_for(lambda: (lambda s: s if s and len([f for f in s["lines"] if f.get("src") == "native"]) >= 2
                                else None)(self.state()), 20)
         self.assertTrue(st, self.log())
