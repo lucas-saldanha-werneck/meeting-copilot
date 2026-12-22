@@ -57,7 +57,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.41.0"
+__version__ = "0.42.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1812,6 +1812,7 @@ class State:
         # its id is never reused). By object, not by id or time: the two transcripts' ids and clocks differ.
         # The same meeting read again (a pause) brings new line objects, so its old lines show again.
         self.lines_cleared: dict[int, dict] = {}
+        self.rules_lifted: dict[int, dict] = {}   # id(line) -> line: rules against AI the user said are over
         self.cleared_at = 0.0             # when "Clear" was last tapped in this meeting (0 = never)
         self.lines: list[dict] = []       # {id, who, start, end, text}, src "own" for the own transcription's
         self.last_id = 0
@@ -1890,11 +1891,12 @@ class State:
         return {"enabled": S.mic, "show": S.mic and self.meeting is not None and not self.mic_app,
                 "on": on, "state": state, "app": self.mic_app}
 
-    def clear_screen(self) -> int:
+    def clear_screen(self, lift_rule: bool = False) -> int:
         """The page's "Clear": the cards shown now (Say this, Ask this, Corrections, Facts, Look answers) and
         the transcript lines leave the page, on every device, and the AI forgets them: the next round goes to
         a fresh process that gets only what came after the Clear, the goals and the doc (see ai_lines). A rule
-        against AI help said in this meeting is the one thing kept (meeting_rules). What comes later shows as
+        against AI help said in this meeting goes too when the user says that part is over (lift_rule: the page
+        shows the line and asks); otherwise it is the one thing kept (meeting_rules). What comes later shows as
         usual. Nothing is deleted: the saved session, the log and the notes keep every item. Returns how many
         cards left."""
         n = 0
@@ -1910,23 +1912,30 @@ class State:
                 self.lines_cleared[id(f)] = f
             k = len(self.lines_cleared) - k
             self.cleared_at = now()
+            lifted = self.ai_rules() if lift_rule else []
+            self.rules_lifted.update((id(f), f) for f in lifted)
             # the old lines are not news to the next rounds, and an old card no longer holds a new one back
             last = max((f["id"] for f in self.lines), default=0)
             self.assist_seen, self.data_seen = max(self.assist_seen, last), max(self.data_seen, last)
             self.say_gone = []
             self.silent, self.silent_since = 0, 0.0
         print(f"{clock(now())} page cleared ({n} cards and {k} transcript lines hidden, also from the "
-              f"AI; nothing deleted)", flush=True)
+              f"AI; nothing deleted)" + (" (the user said the part with the rule against AI is over)" if lifted else ""), flush=True)
         return n
 
     def ai_lines(self) -> list[dict]:
         """The transcript lines the AI may see: those after the last "Clear". Call with the lock held."""
         return list(self.shown_lines(len(self.lines))) if self.lines else []
 
+    def ai_rules(self) -> list[dict]:
+        """The lines of this meeting that forbid AI help (AI_RULE_RE), but for those the user said are over.
+        Call with the lock held."""
+        return [f for f in self.lines if id(f) not in self.rules_lifted and AI_RULE_RE.search(f["text"])]
+
     def meeting_rules(self) -> list[dict]:
-        """The cleared lines of this meeting that forbid AI help (AI_RULE_RE), the first few: a Clear does not
-        lift the meeting's own rule. A new meeting starts with none. Call with the lock held."""
-        return [f for f in self.lines if id(f) in self.lines_cleared and AI_RULE_RE.search(f["text"])][:5]
+        """The rules against AI help that a Clear took off the page and the user did not say are over, the first
+        few: the AI still gets them. A new meeting starts with none. Call with the lock held."""
+        return [f for f in self.ai_rules() if id(f) in self.lines_cleared][:5]
 
     def shown_lines(self, n: int) -> list[dict]:
         """The latest `n` transcript lines that came after the last "Clear". Call with the lock held."""
@@ -1980,6 +1989,7 @@ class State:
                     "frames_used": dict(self.frames_used),
                 },
                 "mic": self.mic_public(),
+                "ai_rule": next((f["text"][:200] for f in self.ai_rules()), "") if self.meeting else "",
                 "own": OWN.public(),
                 "native": NATIVE.public(),
                 "look": {
@@ -2821,8 +2831,8 @@ def recent(lines: list[dict], keep_s: float = WINDOW_S) -> list[dict]:
 # a line that forbids AI help in the meeting ("avoid using external tools, including AI agents")
 _AI_WORD = (r"(?:\bA\.?I\b|\bIA\b|artificial intelligence|intelig[eê]ncia artificial|chat ?gpt|copilots?\b|"
             r"external tools?|ferramentas? externas?)")
-_AI_NO = (r"(?:\bavoid|\bdo not\b|\bdon[’']?t\b|\bnot (?:allowed|permitted)|\bprohibit|\bforbid|\bforbidden|"
-          r"\bwithout\b|\bbanned?\b|\bevite|\bn[aã]o (?:use|usar|pode|é permitid)|\bproibid|\bsem (?:usar|uso))")
+_AI_NO = (r"(?:\bavoid|(?<!\bI )(?<!\bwe )(?<!\bthey )(?:\bdo not\b|\bdon[’']?t\b)|\bnot (?:allowed|permitted)|\bprohibit|\bforbid|\bforbidden|"
+          r"\bbanned?\b|\bevite|\bn[aã]o (?:use|usar|pode|é permitid)|\bproibid)")
 AI_RULE_RE = re.compile(f"{_AI_NO}.{{0,80}}{_AI_WORD}|{_AI_WORD}.{{0,80}}{_AI_NO}", re.I)
 
 LATE_HEAD = ("## SAID EARLIER, ARRIVED LATE (context only: the conversation has moved on, do not answer or "
@@ -9431,9 +9441,9 @@ class Page(BaseHTTPRequestHandler):
                   flush=True)
             return self._json(200, {"ok": True})
         if path == "/clear":
-            # {}: "Clear" on the page: the cards and lines shown now leave the page on every device (nothing
+            # {"lift_rule": true when the user said the part with a rule against AI is over}: "Clear" on the page: the cards and lines shown now leave the page on every device (nothing
             # is deleted: the saved session, the log and the notes keep them)
-            n = E.clear_screen()
+            n = E.clear_screen(lift_rule=body.get("lift_rule") is True)
             CHANGES.bump()
             # a fresh AI process, ready before the next line (after any round in progress)
             threading.Thread(target=SESSION.relanguage, args=("page cleared",), daemon=True).start()
