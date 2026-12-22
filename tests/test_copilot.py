@@ -353,6 +353,45 @@ class Logic(unittest.TestCase):
         copilot.check_apply(b, "agree")
         self.assertEqual([d["text"] for d in e.public()["look"]["items"]], ["fast answer"])
 
+    def test_clear_makes_the_ai_forget_all_but_a_rule_against_ai(self):
+        old_e, old_s = copilot.E, copilot.S
+        self.addCleanup(setattr, copilot, "E", old_e)
+        self.addCleanup(setattr, copilot, "S", old_s)
+        copilot.S = copilot.Settings({})
+        copilot.E = copilot.State()
+        e = copilot.E
+        e.reset({"id": 1, "title": "t", "start": 0})
+        rule = "Please avoid using external tools, including AI agents, as this will affect"
+        e.lines.extend([{"id": 1, "who": "Others", "text": "The Acme budget is late.", "start": 1.0, "end": 2.0},
+                        {"id": 2, "who": "Others", "text": rule, "start": 3.0, "end": 4.0}])
+        copilot.apply_say(["Fix the launch date."], 1.0)
+        self.assertEqual(len(e.ai_lines()), 2)
+        self.assertNotIn("RULES OF THIS MEETING", copilot.meeting_context())   # it is in the transcript itself
+        sess = type(copilot.SESSION)()
+        sess.prompt, sess.model, sess.remote = sess.system_prompt(), copilot.S.model, copilot.REMOTE.use()
+        sess.epoch = e.clears
+        self.assertFalse(sess.stale())
+        with contextlib.redirect_stdout(io.StringIO()):
+            e.clear_screen()
+        self.assertTrue(sess.stale())                                 # its memory has the cleared lines
+        self.assertEqual((e.ai_lines(), e.assist_seen, e.data_seen), ([], 2, 2))
+        ctx = copilot.meeting_context()
+        self.assertIn(rule, ctx)
+        self.assertNotIn("Acme", ctx)
+        e.lines.append({"id": 3, "who": "Others", "text": "Second meeting.", "start": 9.0, "end": 10.0})
+        self.assertEqual([f["id"] for f in e.ai_lines()], [3])
+        copilot.apply_say(["Fix the launch date."], 2.0)              # a cleared card holds nothing back
+        self.assertEqual([d["text"] for d in e.public()["say"]], ["Fix the launch date."])
+        e.reset({"id": 2, "title": "t2", "start": 0})                 # a new recording: no rule left
+        self.assertNotIn("RULES OF THIS MEETING", copilot.meeting_context())
+
+    def test_ai_rule_lines(self):
+        for s in ("AI tools are not allowed in this interview.", "Não use inteligência artificial.",
+                  "avoid using external tools, including AI agents"):
+            self.assertTrue(copilot.AI_RULE_RE.search(s), s)
+        for s in ("We build AI agents for clients.", "I said the main plan is ready.", "Do not wait for me."):
+            self.assertFalse(copilot.AI_RULE_RE.search(s), s)
+
     def test_shown_say_items_carry_ids_even_from_a_saved_session(self):
         old_e = copilot.E
         self.addCleanup(setattr, copilot, "E", old_e)
