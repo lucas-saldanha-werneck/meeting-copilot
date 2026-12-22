@@ -6541,7 +6541,8 @@ class Live(unittest.TestCase):
         self.start(MEETING_COPILOT_ASR=asr, MEETING_COPILOT_CAPTURE_ENGINE="Parakeet",
                    MEETING_COPILOT_CAPTURE_APP=os.path.join(ROOT, "tests", "fake_capture.py"),
                    MEETING_COPILOT_CONFIRM_AI="1")
-        self.speak()
+        # no Muesli lines here: the page state has the last 8 lines only, and the script's 10 landing after the
+        # two native ones pushed them out (a random failure)
         st = wait_for(lambda: (lambda s: s if s and len([f for f in s["lines"] if f.get("src") == "native"]) >= 2
                                else None)(self.state()), 20)
         self.assertTrue(st, self.log())
