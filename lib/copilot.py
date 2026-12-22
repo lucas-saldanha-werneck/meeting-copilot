@@ -57,7 +57,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.40.0"
+__version__ = "0.41.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1812,6 +1812,7 @@ class State:
         # its id is never reused). By object, not by id or time: the two transcripts' ids and clocks differ.
         # The same meeting read again (a pause) brings new line objects, so its old lines show again.
         self.lines_cleared: dict[int, dict] = {}
+        self.cleared_at = 0.0             # when "Clear" was last tapped in this meeting (0 = never)
         self.lines: list[dict] = []       # {id, who, start, end, text}, src "own" for the own transcription's
         self.last_id = 0
         self.muesli_last = 0              # the last Muesli line read (its id in Muesli's database)
@@ -1891,8 +1892,11 @@ class State:
 
     def clear_screen(self) -> int:
         """The page's "Clear": the cards shown now (Say this, Ask this, Corrections, Facts, Look answers) and
-        the transcript lines leave the page, on every device; what comes later shows as usual. Nothing is
-        deleted: the saved session, the log and the notes keep every item. Returns how many cards left."""
+        the transcript lines leave the page, on every device, and the AI forgets them: the next round goes to
+        a fresh process that gets only what came after the Clear, the goals and the doc (see ai_lines). A rule
+        against AI help said in this meeting is the one thing kept (meeting_rules). What comes later shows as
+        usual. Nothing is deleted: the saved session, the log and the notes keep every item. Returns how many
+        cards left."""
         n = 0
         with self.lock:
             self.clears += 1
@@ -1905,8 +1909,24 @@ class State:
             for f in self.lines:
                 self.lines_cleared[id(f)] = f
             k = len(self.lines_cleared) - k
-        print(f"{clock(now())} page cleared ({n} cards and {k} transcript lines hidden; nothing deleted)", flush=True)
+            self.cleared_at = now()
+            # the old lines are not news to the next rounds, and an old card no longer holds a new one back
+            last = max((f["id"] for f in self.lines), default=0)
+            self.assist_seen, self.data_seen = max(self.assist_seen, last), max(self.data_seen, last)
+            self.say_gone = []
+            self.silent, self.silent_since = 0, 0.0
+        print(f"{clock(now())} page cleared ({n} cards and {k} transcript lines hidden, also from the "
+              f"AI; nothing deleted)", flush=True)
         return n
+
+    def ai_lines(self) -> list[dict]:
+        """The transcript lines the AI may see: those after the last "Clear". Call with the lock held."""
+        return list(self.shown_lines(len(self.lines))) if self.lines else []
+
+    def meeting_rules(self) -> list[dict]:
+        """The cleared lines of this meeting that forbid AI help (AI_RULE_RE), the first few: a Clear does not
+        lift the meeting's own rule. A new meeting starts with none. Call with the lock held."""
+        return [f for f in self.lines if id(f) in self.lines_cleared and AI_RULE_RE.search(f["text"])][:5]
 
     def shown_lines(self, n: int) -> list[dict]:
         """The latest `n` transcript lines that came after the last "Clear". Call with the lock held."""
@@ -2798,6 +2818,13 @@ def recent(lines: list[dict], keep_s: float = WINDOW_S) -> list[dict]:
     return [f for f in lines if f["end"] >= end - keep_s]
 
 
+# a line that forbids AI help in the meeting ("avoid using external tools, including AI agents")
+_AI_WORD = (r"(?:\bA\.?I\b|\bIA\b|artificial intelligence|intelig[eê]ncia artificial|chat ?gpt|copilots?\b|"
+            r"external tools?|ferramentas? externas?)")
+_AI_NO = (r"(?:\bavoid|\bdo not\b|\bdon[’']?t\b|\bnot (?:allowed|permitted)|\bprohibit|\bforbid|\bforbidden|"
+          r"\bwithout\b|\bbanned?\b|\bevite|\bn[aã]o (?:use|usar|pode|é permitid)|\bproibid|\bsem (?:usar|uso))")
+AI_RULE_RE = re.compile(f"{_AI_NO}.{{0,80}}{_AI_WORD}|{_AI_WORD}.{{0,80}}{_AI_NO}", re.I)
+
 LATE_HEAD = ("## SAID EARLIER, ARRIVED LATE (context only: the conversation has moved on, do not answer or "
              "suggest a reply to these)")
 
@@ -2850,12 +2877,19 @@ def meeting_context(doc: tuple | None = None, say: bool = False) -> str:
         lines.append(f"Meeting: {E.meeting['title']}")
     g = goals_text()
     block = doc_block(doc, say)
-    return "\n".join(lines + ([g] if g else []) + (["", block] if block else []))
+    rules = E.meeting_rules() if E.meeting else []
+    kept = ["", "## RULES OF THIS MEETING (said earlier, still in force)\n" + fmt(rules)] if rules else []
+    return "\n".join(lines + ([g] if g else []) + kept + (["", block] if block else []))
 
 
 def similar(a: str, b: str) -> bool:
     a, b = a.lower().strip(), b.lower().strip()
     return a == b or SequenceMatcher(None, a, b).ratio() > 0.72
+
+
+def live_cards(items: list[dict]) -> list[dict]:
+    """The cards a Clear has not taken off the page."""
+    return [d for d in items if not d.get("cleared")]
 
 
 def say_ids() -> None:
@@ -2884,17 +2918,18 @@ def apply_say(items, ts: float) -> None:
             continue
         if any(similar(text, g) for g in E.say_gone[-30:]):
             continue
-        # a card taken off the page by Clear is not replaced: the text is a new card (if not a repeat)
+        # a card taken off the page by Clear is not replaced: the text is a new card
         old = next((d for d in E.say if rid and d["id"] == rid and rid not in used and not d.get("cleared")), None)
         if old is not None:
-            if similar(text, old["text"]) or any(similar(text, d["text"]) for d in E.say if d is not old):
+            if similar(text, old["text"]) or any(
+                    similar(text, d["text"]) for d in E.say if d is not old and not d.get("cleared")):
                 continue
             used.add(rid)
             E.say_gone.append(old["text"])
             E.say.remove(old)
             E.say.append({"text": text, "ts": ts, "id": old["id"]})
             done += 1
-        elif not any(similar(text, d["text"]) for d in E.say):
+        elif not any(similar(text, d["text"]) for d in E.say if not d.get("cleared")):
             E.say_seq += 1
             E.say.append({"text": text, "ts": ts, "id": f"s{E.say_seq}"})
             done += 1
@@ -3085,6 +3120,7 @@ class AssistSession:
         self.seeded = False                  # has had its first message (goals + recent transcript)
         self.sent_upto = 0                   # last transcript line id it has seen
         self.goals_sent = None               # (objective, goal texts, doc signature) as it last saw them
+        self.epoch = 0                       # E.clears of the context it was given (another one: stale)
         self.clears_sent = 0                 # E.clears as it last saw it (the "screen cleared" note goes once)
         self.turns = 0
         self.tokens = 0                      # context size at its last answer
@@ -3124,6 +3160,7 @@ class AssistSession:
         remote = REMOTE.use()
         env, mode, pause = (None, "the remote machine", None) if remote else \
             CREDIT.choose() if S.credit else (None, "subscription", None)
+        self.epoch = E.clears
         prompt = self.system_prompt()   # read once: what it runs with is what self.prompt says
         model = S.model                 # the same for the model (the page may switch it)
         p = subprocess.Popen(self.cmd(prompt, remote, model), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -3204,8 +3241,8 @@ class AssistSession:
     def stale(self) -> bool:
         """Was it started with another system prompt than a fresh one gets now (the language changed), with
         another model (switched on the page), or on the other machine than a fresh one would use (the remote
-        machine went out or came back)?"""
-        return self.prompt != self.system_prompt() or self.model != S.model or self.remote != REMOTE.use()
+        machine went out or came back), or before the last Clear (it still remembers the cleared lines)?"""
+        return self.epoch != E.clears or self.prompt != self.system_prompt() or self.model != S.model or self.remote != REMOTE.use()
 
     def warm(self, owner, why: str = "") -> None:
         """Starts the process ahead of the first round, so that round has no start-up cost. A process armed
@@ -3339,6 +3376,8 @@ class AssistSession:
                     self.owner = mid
                     p, q = self.proc, self.events
                     seed = not self.seeded
+                    if seed:   # a Clear during this round: the process gets the old context, so it is stale after
+                        self.epoch = snap.get("clears", self.epoch)
                     msg, upto = self._message(snap, seed)
                     send = [fr for fr in (frames or []) if seed or fr["id"] > frames_seen]
                     content = image_content(msg, send) if send else msg
@@ -3469,22 +3508,24 @@ def assist_round(queued: float | None = None) -> None:
         if not E.ai_allowed(mid):
             return
         E.assist_failed = True   # until it answers: a failing AI is not called again within ASSIST_LINE_S
-        lines = list(E.lines)
+        lines = E.ai_lines()
         seen = E.assist_seen
         say_ids()
-        # a card taken off the page by Clear is not offered for "replaces", but it still keeps a repeat out
+        # what Clear took off the page does not go to the AI either
         say_cards = [f"[{d['id']}] {d['text']}" for d in [d for d in E.say if not d.get("cleared")][-15:]]
-        shown = say_cards + [d["text"] for d in E.say[-15:] if d.get("cleared")] + [d["text"] for d in E.ask[-15:]] + [c["quote"] for c in E.corrections[-10:]]
+        shown = (say_cards + [d["text"] for d in live_cards(E.ask)[-15:]]
+                 + [c["quote"] for c in live_cards(E.corrections)[-10:]])
         dsnap = DOC.get()   # one read for the text and its signature (the doc may be read again meanwhile)
         ctx = meeting_context(dsnap, say=True)
         goals_sent = [m["text"] for m in E.goals]   # the numbers in the answer refer to this list
         snap = {"lines": lines, "seen": seen, "shown": shown, "say_cards": say_cards, "ctx": ctx, "goals": goals_text(),
                 "clears": E.clears, "fresh_after": now() - S.stale_s if S.stale_s else None,
                 "gsig": (E.goal.strip(), goals_sent, doc_sig(dsnap)), "doc": doc_block(dsnap, say=True)}
-        frames_seen = E.frames_seen
+        frames_seen, cleared_at = E.frames_seen, E.cleared_at
         sources = vision_sources()
         meeting_start = parse_iso((E.meeting or {}).get("start"))
     frames = FRAMES.for_ai(mid, now(), sources) if mid is not None and sources else []
+    frames = [fr for fr in frames if fr["seen"] >= cleared_at]   # not a picture from before the last Clear
     for fr in frames:
         fr["label"] = (f"Frame: {'meeting screen' if fr['source'] == 'screen' else 'phone camera'} at "
                        f"{clock(fr['ts'])}{' (NEW)' if fr['id'] > frames_seen else ''}")
@@ -3545,6 +3586,10 @@ def assist_round(queued: float | None = None) -> None:
     with E.lock:
         if not still_wanted(mid):
             return
+        if E.clears != snap["clears"]:   # made from what the user has just cleared
+            E.assist_failed = False
+            print(f"{clock(ts)} AI answer dropped (the page was cleared meanwhile)", flush=True)
+            return
         E.assist_seen = max((f["id"] for f in lines), default=seen)
         E.assist_failed = False
         count_silent(lines, seen, r, model, ts)
@@ -3556,10 +3601,11 @@ def assist_round(queued: float | None = None) -> None:
                 if fr["id"] > frames_seen:
                     E.frames_used[fr["source"]] = E.frames_used.get(fr["source"], 0) + 1
         apply_say(r.get("say"), ts)
-        for t in fresh(r.get("ask", []) or [], E.ask):
+        for t in fresh(r.get("ask", []) or [], live_cards(E.ask)):
             E.ask.append({"text": t, "ts": ts})
         for c in (r.get("corrections", []) or [])[:2]:
-            if isinstance(c, dict) and c.get("quote") and not any(similar(c["quote"], x["quote"]) for x in E.corrections):
+            if isinstance(c, dict) and c.get("quote") and not any(
+                    similar(c["quote"], x["quote"]) for x in live_cards(E.corrections)):
                 E.corrections.append({"quote": c["quote"], "problem": c.get("problem", ""),
                                       "suggestion": c.get("suggestion", ""), "ts": ts})
         # the goals may have changed during the call: mark a goal by the text that was sent, not its number
@@ -4390,9 +4436,9 @@ def data_round(queued: float | None = None) -> None:
         mid = (E.meeting or {}).get("id")
         if not E.ai_allowed(mid):
             return
-        lines = list(E.lines)
+        lines, clears = E.ai_lines(), E.clears
         seen = E.data_seen
-        shown = [d["markdown"][:160] for d in E.data[-8:]]
+        shown = [d["markdown"][:160] for d in live_cards(E.data)[-8:]]
         ctx = meeting_context()
     msg = data_message(lines, seen, shown, ctx)
     t0 = now()
@@ -4400,7 +4446,7 @@ def data_round(queued: float | None = None) -> None:
     text = fact_text(lines, seen, shown, msg, info)[0]
     ts = now()
     with E.lock:
-        if not still_wanted(mid):
+        if not still_wanted(mid) or E.clears != clears:   # a Clear meanwhile: made from cleared lines
             return
         E.data_seen = max((f["id"] for f in lines), default=seen)
         if not is_empty(text):
@@ -4922,7 +4968,7 @@ def ask_message(q: str) -> str:
     search, shared by the fast answer and the check)."""
     with E.lock:
         ctx = meeting_context()
-        lines = recent(list(E.lines)) if E.meeting else []
+        lines = recent(E.ai_lines()) if E.meeting else []
     return (ctx + ("\n\n## TRANSCRIPT (latest lines)\n" + fmt(lines) if lines else "") + ask_notes(q) + lang_line()
             + "\n\n## QUESTION\n" + q)
 
@@ -5412,7 +5458,7 @@ def look_round(queued: float | None = None) -> None:
             return
         gen, question, seen = E.look_gen, E.look_question, E.look_seen
         E.look_question, E.look_round_at = "", now()
-        shown = [i["text"] for i in E.look_items[-12:]]
+        shown = [i["text"] for i in live_cards(E.look_items)[-12:]]
     frames = []
     try:
         t = now()
@@ -9389,6 +9435,8 @@ class Page(BaseHTTPRequestHandler):
             # is deleted: the saved session, the log and the notes keep them)
             n = E.clear_screen()
             CHANGES.bump()
+            # a fresh AI process, ready before the next line (after any round in progress)
+            threading.Thread(target=SESSION.relanguage, args=("page cleared",), daemon=True).start()
             return self._json(200, {"ok": True, "cleared": n})
         if path == "/own":
             # {"device": true, "page": <id>, "name": "iPad", "meeting": <id shown>}: this page (on any device)
