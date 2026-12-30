@@ -57,7 +57,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.42.0"
+__version__ = "0.42.1"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -7326,6 +7326,12 @@ class NativeCapture:
         for x in (conn, srv):
             if x is not None:
                 try:
+                    # _serve still reads through makefile(), and Python keeps the socket open until that ends too:
+                    # close() alone left the app running with the microphone on after the meeting (30/12)
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
                     x.close()   # the app stops when its socket closes
                 except OSError:
                     pass
@@ -7362,6 +7368,8 @@ class NativeCapture:
                 n = struct.unpack(">I", head[1:])[0]
                 data = f.read(n) if n else b""
                 tag = head[:1]
+                if self.conn is not conn:   # stopped, or a newer capture took over: never feed its engines
+                    break
                 if tag in CAPTURE_CHANNELS:
                     self._audio(tag, data)
                 elif tag in (b"I", b"E"):
@@ -7373,6 +7381,11 @@ class NativeCapture:
                     print(f"{clock(now())} native capture: {text}", flush=True)
         except (OSError, ValueError):
             pass
+        for x in (f, conn):
+            try:
+                x.close()
+            except OSError:
+                pass
         with self.lock:
             mine = self.conn is conn
         if mine:

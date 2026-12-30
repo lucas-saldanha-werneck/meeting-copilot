@@ -6587,6 +6587,29 @@ class Live(unittest.TestCase):
         tests = {i["name"]: i["state"] for i in st["native"]["selftest"]}
         self.assertEqual((tests["Microphone"], tests["Call sound"]), ("bad", "bad"), st["native"]["selftest"])
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs unix sockets")
+    def test_stopping_the_native_capture_closes_the_apps_socket(self):
+        """30/12: after the meeting the capture app kept the microphone on, because its socket never closed (the
+        reading thread still held it). The app stops when it reads the end of the socket, so that must come."""
+        cap = copilot.NativeCapture()
+        path = os.path.join(tempfile.mkdtemp(dir="/tmp"), "c.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        app = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), True)
+        self.addCleanup(app.close)
+        srv.bind(path)
+        srv.listen(1)
+        cap.server, cap.running = srv, True
+        reader = threading.Thread(target=cap._serve, args=(srv,), daemon=True)
+        reader.start()
+        app.connect(path)
+        self.assertTrue(wait_for(lambda: cap.conn is not None, 5))
+        app.settimeout(5)
+        cap.stop("meeting over")
+        self.assertEqual(app.recv(1), b"")   # raises on timeout: the socket is still open
+        reader.join(5)
+        self.assertFalse(reader.is_alive())
+
     @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
     def test_native_capture_error_is_shown_and_muesli_goes_on(self):
         asr = shlex.join([PY, os.path.join(ROOT, "tests", "fake_asr.py")])
