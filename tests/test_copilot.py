@@ -353,9 +353,21 @@ class Logic(unittest.TestCase):
                                     first.replace("Luma", "Lumo"), first.replace("Monday", "Tuesday")), 2):
             copilot.apply_say([{"text": change, "replaces": "s1"}], i)
             self.assertEqual([(d["text"], d["ts"]) for d in e.say], [(change, i)])
-        for repeat in (change.upper(), first.replace("Luma", "Lúma!")):  # live and gone
+        for repeat in (change.upper(), change.replace("Luma", "Lúma!")):
             copilot.apply_say([{"text": repeat, "replaces": "s1"}], 9.0)
             self.assertEqual([(d["text"], d["ts"]) for d in e.say], [(change, 4)])
+
+    SYMBOLS = (("5%", "-5%"), ("5", "-5"), ("5", "5%"), ("C", "C++"), ("C", "C#"), ("1.5", "15"), ("5", "$5"))
+
+    def test_say_can_correct_a_symbol_or_go_back_to_an_earlier_fact(self):
+        for a, b in (("five", "eight"), *self.SYMBOLS):
+            with self.subTest(a=a, b=b):
+                e = self.say_state()
+                first, second = f"The value was {a}.", f"The value was {b}."
+                copilot.apply_say([first], 1)
+                for t, text in enumerate((second, first), 2):
+                    copilot.apply_say([{"text": text, "replaces": "s1"}], t)
+                    self.assertEqual([(d["id"], d["text"], d["ts"]) for d in e.say], [("s1", text, t)])
 
     def test_say_rules_give_an_outline_for_unknown_personal_facts(self):
         rules = " ".join(copilot.SAY_RULES.split())
@@ -384,15 +396,17 @@ class Logic(unittest.TestCase):
         with unittest.mock.patch.object(copilot, "voice_lines") as voice:
             add("When does the blue truck leave", 1000.0, "native")
             add("the harbour on Friday morning?", 1002.0, "native")
-            add("When does the blue truck leave the harbour on Friday?", 1006.0)     # Muesli, cut in another place
+            add("When does the blue truck leave the harbour on Friday morning?", 1006.0)
             self.assertEqual(len(e.lines), 2)
             self.assertEqual(voice.call_count, 3)                                    # still read for a spoken question
+            add("When does the blue truck leave the harbour on Friday?", 1006.0)      # missing "morning"
+            self.assertEqual(len(e.lines), 3)
             add("When does the blue truck leave the harbour on Sunday evening with the crates?", 1010.0)
             add("Yes, on Friday.", 1011.0)                                           # short: never left out
             add("the harbour on Friday morning?", 1012.0, "native")                  # the same microphone: said again
-            self.assertEqual(len(e.lines), 5)
-            add("When does the blue truck leave the harbour on Friday?", 1400.0)     # minutes later: said again
             self.assertEqual(len(e.lines), 6)
+            add("When does the blue truck leave the harbour on Friday?", 1400.0)     # minutes later: said again
+            self.assertEqual(len(e.lines), 7)
             rule = "Please avoid using external tools, including AI agents"
             add(rule, 1500.0, "native")
             add(rule, 1501.0)
@@ -451,12 +465,36 @@ class Logic(unittest.TestCase):
                         if clear:
                             with contextlib.redirect_stdout(io.StringIO()):
                                 e.clear_screen()
-                        add(second, self.ASKED, 300 + skew, lag=150 + delay - skew)
+                        add(second, self.ASKED, 300 + skew, "own" if skew else "native", lag=150 + delay - skew)
                         if clear:
                             self.assertEqual(got(), [(first, self.ASKED)])
                             self.assertEqual(e.ai_lines(), [])
                         else:
                             self.assertEqual(got(), [("Others", self.ASKED)])
+
+    def test_one_source_has_one_clock_even_when_lines_arrive_together(self):
+        for first, second in (("You", "Others"), ("Others", "You")):
+            e, add, got = self.room()
+            add(first, self.ASKED, 100, lag=128)
+            add(second, self.ASKED, 227, lag=1)
+            self.assertEqual(got(), [(first, self.ASKED), (second, self.ASKED)])
+
+    def test_read_new_lines_backlog_never_matches_by_arrival(self):
+        t = datetime(2026, 12, 5, 14, 5, 0).timestamp()
+        for live_first in (False, True):
+            e, add, got = self.room()
+            batch = [dict(line(1, "You", 0, 3, self.ASKED), label="14:00:00"),
+                     dict(line(2, "Others", 120, 123, self.ASKED), label="14:02:00")]
+            if live_first:
+                add("Others", self.ASKED, t - 1)
+            with unittest.mock.patch.object(copilot, "now", return_value=t), \
+                    unittest.mock.patch.object(copilot, "new_lines", return_value=batch), \
+                    unittest.mock.patch.object(copilot, "OWN", copilot.OwnTranscription()):
+                copilot.read_new_lines(unittest.mock.Mock(), 1)
+            if not live_first:
+                add("Others", self.ASKED, t)
+            self.assertEqual([x["spoken_at"] for x in batch], [t - 297, t - 177])
+            self.assertCountEqual(got(), [("You", self.ASKED), ("Others", self.ASKED), ("Others", self.ASKED)])
 
     def test_a_real_repeat_after_twelve_seconds_also_after_clear(self):
         for first, second in (("Others", "Others"), ("You", "Others"), ("Others", "You"), ("You", "You")):
@@ -492,9 +530,87 @@ class Logic(unittest.TestCase):
                     add(whole, " ".join(parts), 100)
                 for i, part in enumerate(parts):
                     add(split, part, 101 + i)
+                    if not split_first and i == 0:
+                        self.assertEqual(got(), [(whole, " ".join(parts)), (split, part)])
+                        self.assertIn(f"] (possible repeat) {split}: {part}", self.message(copilot.AssistSession()))
                 if split_first:
                     add(whole, " ".join(parts), 103)
                 self.assertEqual(got(), [("Others", t) for t in (parts if split == "Others" else [" ".join(parts)])])
+
+    def test_short_parts_match_only_as_a_whole_run_even_after_clear(self):
+        for first, second in (("You", "Others"), ("Others", "You")):
+            for clear in (False, True):
+                e, add, got = self.room()
+                add(first, self.ASKED, 100)
+                if clear:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        e.clear_screen()
+                parts = ["When does the blue truck", "truck leave the harbour", "on Friday?"]
+                for i, part in enumerate(parts):
+                    add(second, part, 101 + i)
+                    if i < 2:
+                        self.assertEqual(len(got()), i + 2)
+                if clear or first == "Others":
+                    self.assertEqual(got(), [(first, self.ASKED)])
+                    self.assertEqual(len(e.ai_lines()), 0 if clear else 1)
+                else:
+                    self.assertEqual(got(), [("Others", part) for part in parts])
+
+    def test_a_contained_answer_stays_in_either_order(self):
+        for answer in ("We should deploy it today.", "We should deploy it today before lunch."):
+            call = "I disagree that " + answer.lower()
+            for first in ("You", "Others"):
+                e, add, got = self.room()
+                pair = [("You", answer), ("Others", call)]
+                if first == "Others":
+                    pair.reverse()
+                for i, (who, text) in enumerate(pair):
+                    add(who, text, 100 + i)
+                self.assertEqual(got(), pair)
+                self.assertIn(f"] (possible repeat) {pair[1][0]}: {pair[1][1]}", self.message(copilot.AssistSession()))
+
+    def test_a_run_cannot_skip_a_line_or_absorb_a_separate_answer(self):
+        for middle in ("No.", "Please avoid using external tools, including AI agents"):
+            e, add, got = self.room()
+            add("You", "When does the blue truck", 100)
+            add("You", middle, 101)
+            add("You", "leave the harbour on Friday?", 102)
+            add("Others", self.ASKED, 103)
+            self.assertEqual(len(got()), 4)
+        e, add, got = self.room()
+        add("You", "On Friday.", 100)
+        add("You", "On Friday we should deploy it before lunch.", 101)
+        add("Others", "On Friday we should deploy it before lunch.", 102)
+        self.assertEqual(got(), [("You", "On Friday."), ("Others", "On Friday we should deploy it before lunch.")])
+
+    def test_both_streams_can_split_the_same_question_at_different_words(self):
+        for first in ("You", "Others"):
+            e, add, got = self.room()
+            mic = ["When does the blue", "truck leave the harbour on Friday?"]
+            call = ["When does the blue truck leave", "the harbour on Friday?"]
+            add("You", mic[0], 100)
+            add("Others", call[0], 101)
+            add(first, (mic if first == "You" else call)[1], 102)
+            self.assertEqual(len(got()), 3)
+            if first == "You":
+                add("Others", call[1], 103)
+            else:
+                add("You", mic[1], 103)
+            self.assertEqual(got(), [("Others", part) for part in call])
+
+    def test_articles_letters_and_symbols_are_real_differences(self):
+        for a, b in (("plan", "plan A"), ("option A", "option E"), ("uma pessoa", "pessoa"),
+                     ("um plano", "plano"), ("é hoje", "hoje"), ("the plan", "plan"), *self.SYMBOLS):
+            for first in ("You", "Others"):
+                with self.subTest(a=a, b=b, first=first):
+                    e, add, got = self.room()
+                    pair = [("You", f"Can you confirm the final choice was {a}?"),
+                            ("Others", f"Can you confirm the final choice was {b}?")]
+                    if first == "Others":
+                        pair.reverse()
+                    for i, (who, text) in enumerate(pair):
+                        add(who, text, 100 + i)
+                    self.assertEqual(got(), pair)
 
     def test_cover_needs_one_source_and_the_right_word_order(self):
         start = "When does the blue truck leave"
@@ -516,7 +632,7 @@ class Logic(unittest.TestCase):
 
     def test_copy_normalisation_and_the_users_own_words_over_the_call(self):
         call = "When will the café's blue truck leave the harbour on Friday?"
-        mic = "Uh, WHEN will cafe’s blue truck leave the harbour on Friday"
+        mic = "Uh, WHEN will the cafe’s blue truck leave the harbour on Friday"
         for first in ("You", "Others"):
             for extra in ("", " I disagree."):
                 e, add, got = self.room()

@@ -2983,8 +2983,9 @@ def same_say(a: str, b: str) -> bool:
 
 
 def words(text: str) -> list[str]:
-    """Exact words in order, including negations, numbers and repeated words."""
-    return re.findall(r"[^\W_]+(?:'[^\W_]+)*", fold(text).replace("’", "'").replace("‘", "'"))
+    """Keep signs, decimal points and symbols in words like -5%, $1.50, C++ and C#."""
+    text = fold(text).replace("’", "'").replace("‘", "'").replace("−", "-")
+    return re.findall(r"[$€£]?[+-]?[^\W_]+(?:'[^\W_]+|(?<=\d)[.,]\d+)*[+#%]*|[-+%#$€£]", text)
 
 
 def repeats(text: str, shown: list[str]) -> bool:
@@ -3051,7 +3052,7 @@ def apply_say(items, ts: float, new_question: bool = False) -> None:
         same = [d["text"] for d in live_cards(E.say) if d["q"] == q and d is not old]
         if old is not None:
             corrected = words(text)
-            if any(corrected == words(x) for x in [old["text"], *same, *E.say_gone[-30:]]):
+            if any(corrected == words(x) for x in [old["text"], *same]):
                 continue
             used.add(rid)
             E.say_gone.append(old["text"])
@@ -8425,47 +8426,79 @@ def read_new_lines(con: sqlite3.Connection, meeting_id: int) -> None:
 
 
 TWICE_S = 180      # with a missing speech clock, warn about possible repeats this far apart
-TWICE_NEAR_S = 6   # close on either clock: speech or arrival
+TWICE_NEAR_S = 6
 TWICE_LINES = 512  # bound the search by line count so even a very late transcript can match
-TWICE_WORDS = 6    # a shorter line ("Yes, of course, on Friday.") is never taken for a repeat
-# Only articles and common hesitations in English and Portuguese (é and né after folding).
-FILLERS = frozenset("a an the uh um er hm well so o os as uma e ne".split())
+TWICE_RUN = 6      # adjacent lines of one speaker on one source
+TWICE_WORDS = 6    # minimum for the whole run
+FILLERS = frozenset("uh uhm umm er hm hmm".split())
+
+
+def source(f: dict) -> str:
+    return f.get("src") or "muesli"
 
 
 def same_time(f: dict, x: dict) -> bool:
-    """Engines can disagree on the speech clock, or one can send a line minutes late."""
+    """One source has one clock. Live arrivals can also match across engines whose clocks disagree."""
     a, b = f.get("spoken_at"), x.get("spoken_at")
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= TWICE_NEAR_S:
-        return True
-    return "seen_at" in f and "seen_at" in x and abs(f["seen_at"] - x["seen_at"]) <= TWICE_NEAR_S
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if abs(a - b) <= TWICE_NEAR_S:
+            return True
+        if source(f) == source(x):
+            return False
+    return (not f.get("backlog") and not x.get("backlog") and "seen_at" in f and "seen_at" in x
+            and abs(f["seen_at"] - x["seen_at"]) <= TWICE_NEAR_S)
 
 
-def copy_words(f: dict) -> list[str]:
-    """Short lines and rules against AI help always go in and always stay."""
-    w = words(f["text"])
-    return w if len(w) >= TWICE_WORDS and not AI_RULE_RE.search(f["text"]) else []
+def runs(lines: list[dict], near: dict | None = None, omit=FILLERS):
+    """Consecutive cuts in speech order. An ineligible line breaks a run, even between matching words."""
+    streams = {}
+    for x in lines:
+        streams.setdefault((source(x), x["who"]), []).append(x)
+    for group in streams.values():
+        group.sort(key=lambda x: (x["start"], x["end"]))
+        parts = []
+        for x in group:
+            if (near is not None and not same_time(near, x)) or AI_RULE_RE.search(x["text"]):
+                parts.append(None)
+            else:
+                parts.append(tuple(w for w in words(x["text"]) if w not in omit))
+        for i in range(len(group)):
+            joined = ()
+            for j in range(i, min(i + TWICE_RUN, len(group))):
+                part = parts[j]
+                if part is None:
+                    break
+                # Allow repeated words at a cut, but never swallow a whole line as overlap.
+                overlap = max(0, min(len(joined), len(part)) - 1)
+                while overlap and joined[-overlap:] != part[:overlap]:
+                    overlap -= 1
+                joined = joined + part[overlap:]
+                yield group[i:j + 1], joined
+
+
+def equal_runs(f: dict, mine: list[dict], other: list[dict]) -> tuple[list[dict], list[dict]] | None:
+    """Only a whole run containing the incoming line can make another whole run redundant."""
+    mine = sorted([*mine, f], key=lambda x: (x["start"], x["end"]))
+    at = next(i for i, x in enumerate(mine) if x is f)
+    candidates = {}
+    for run, w in runs(mine[max(0, at - TWICE_RUN + 1):at + TWICE_RUN]):
+        if len(w) >= TWICE_WORDS and any(x is f for x in run):
+            candidates.setdefault(w, []).append(run)
+    if not candidates:
+        return None
+    for run, w in runs(other, f):
+        for own in candidates.get(w, ()):
+            if all(same_time(x, y) for x in own for y in run):
+                return own, run
+    return None
 
 
 def covered(f: dict, lines: list[dict]) -> bool:
-    """All the words in order in one other stream. Never skip a word like 'not' between matches."""
-    if not lines:
+    """For (again) only, a whole call line can be part of a longer microphone message."""
+    mine = tuple(words(f["text"]))
+    if not lines or len(mine) < TWICE_WORDS or AI_RULE_RE.search(f["text"]):
         return False
-    mine = [w for w in copy_words(f) if w not in FILLERS]
-    if not mine:
-        return False
-    streams = {}
-    for x in lines:
-        if same_time(f, x):
-            streams.setdefault((x.get("src") or "muesli", x["who"]), []).append(x)
-    for stream in streams.values():
-        held = []
-        for x in sorted(stream, key=lambda x: (x["start"], x["end"])):
-            part = [w for w in words(x["text"]) if w not in FILLERS]
-            # Neighbouring cuts sometimes share their last and first few words.
-            overlap = min(len(held), len(part))
-            while overlap and held[-overlap:] != part[:overlap]:
-                overlap -= 1
-            held.extend(part[overlap:])
+    for _, held in runs(lines, f, omit=()):
         if any(held[i:i + len(mine)] == mine for i in range(len(held) - len(mine) + 1)):
             return True
     return False
@@ -8477,33 +8510,43 @@ def word_pairs(w: list[str]) -> list[tuple[str, str]]:
 
 def mostly_in(f: dict, lines: list[dict]) -> bool:
     """Pair overlap is only a hint to the AI. It never removes speech."""
-    mine = word_pairs(copy_words(f))
+    mine = word_pairs(words(f["text"]))
     if not mine:
         return False
-    held = {p for x in lines for p in word_pairs(words(x["text"]))}
+    held = set()
+    for x in lines:
+        pairs = word_pairs(words(x["text"]))
+        if not pairs or max(len(mine), len(pairs)) + 1 < TWICE_WORDS:
+            continue
+        if len(pairs) < len(mine) and sum(p in mine for p in pairs) >= 0.75 * len(pairs):
+            return True
+        held.update(pairs)
     return sum(p in held for p in mine) >= 0.75 * len(mine)
 
 
 def one_copy(f: dict, t: float) -> bool:
     """Keep call sound over a microphone copy, in either arrival order. Call with E.lock held."""
     f.setdefault("seen_at", t)
-    src = f.get("src") or "muesli"
+    if AI_RULE_RE.search(f["text"]):
+        return True
+    src = source(f)
     call = f["who"] == "Others"
     recent_lines = E.lines[-TWICE_LINES:]
     # The same app can hear the same speech on both its microphone and its call channel.
-    other = [x for x in recent_lines if (x.get("src") or "muesli") != src or (x["who"] == "Others") != call]
-    # A cleared copy stays off the page, even when the call sound arrives second.
-    if covered(f, [x for x in other if not call or x["who"] == "Others" or id(x) in E.lines_cleared]):
-        return False
+    other = [x for x in recent_lines if source(x) != src or (x["who"] == "Others") != call]
+    if not other:
+        return True
+    mine = [x for x in recent_lines if source(x) == src and x["who"] == f["who"] and id(x) not in E.lines_cleared]
     live = [x for x in other if id(x) not in E.lines_cleared]
-    if call:
-        calls = [x for x in recent_lines if x["who"] == "Others" and (x.get("src") or "muesli") == src
-                 and id(x) not in E.lines_cleared]
-        calls.append(f)
-        gone = {id(x) for x in live if x["who"] != "Others" and same_time(f, x) and covered(x, calls)}
-        if gone:
-            E.lines = [x for x in E.lines if id(x) not in gone]
-            live = [x for x in live if id(x) not in gone]
+    # Never join across Clear. A cleared run wins even over incoming call sound.
+    cleared = [x for x in other if id(x) in E.lines_cleared]
+    match = (cleared and equal_runs(f, mine, cleared)) or equal_runs(f, mine, live)
+    if match:
+        own, peer = match
+        keep_call = call and peer[0]["who"] != "Others" and id(peer[0]) not in E.lines_cleared
+        gone = {id(x) for x in (peer if keep_call else own)}
+        E.lines = [x for x in E.lines if id(x) not in gone]
+        return keep_call
     possible = [x for x in live if same_time(f, x) or
                 ((f.get("spoken_at") is None or x.get("spoken_at") is None)
                  and abs(f["seen_at"] - x["seen_at"]) <= TWICE_S)]
@@ -8520,8 +8563,12 @@ def add_lines(lines: list[dict], t: float) -> None:
         return
     with E.lock:
         first = E.last_id == 0
+        times = [f["spoken_at"] for f in lines if isinstance(f.get("spoken_at"), (int, float))]
+        backlog = len(times) > 1 and max(times) - min(times) > TWICE_NEAR_S
         all_lines, lines = lines, []
         for f in all_lines:
+            if backlog:
+                f["backlog"] = True   # a shared arrival time says nothing about when these lines were said
             if one_copy(f, t):
                 f["id"] = max(E.last_id + 1, int(f.get("id") or 0))
                 E.last_id = f["id"]

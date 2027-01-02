@@ -671,10 +671,12 @@ How it works:
   second tap (only its own Allow, the first time). The bar goes away once a device microphone is on or the
   transcript catches up. The log says when a page asked, when a device microphone was turned on or off (device
   and page id), when its first audio came, and when the browser blocked it.
-- **When two microphones hear the same speech**, the call sound (“Others”) takes priority. A copy must match
-  word for word in order, apart from fillers and articles, and be spoken or arrive within 6 seconds of the other.
-  If a name, day or other detail differs, both lines stay. The AI gets a warning about likely repeats.
-  Lines under 6 words and rules against AI help always stay. A question asked again later goes in again.
+- **When two microphones hear the same speech**, the call sound (“Others”) takes priority. Up to 6 lines per
+  microphone must match in full, with at least 6 words in all. Hesitations like “uh” can differ. Partial matches
+  and changes like “plan” to “plan A” or “5%” to “-5%” keep both lines. The AI gets a warning about likely repeats.
+  Speech times must be within 6 seconds. For different sources or a missing clock, arrivals within 6 seconds
+  also count, except for a backlog. Rules against AI help always stay. After Clear, a late copy stays hidden
+  and a question asked again later goes in again.
 - **Voices told apart by sound.** One microphone for the whole room hears everyone as one speaker. With
   `MEETING_COPILOT_OWN_SPEAKERS=1` (the default) the server gives each piece of speech a voice print (a 26 MB model,
   about 0.1 s per piece on one core, about 100-150 MB more memory while it records) and groups the pieces by voice:
