@@ -2,7 +2,7 @@
 
 A live meeting copilot for macOS. While a meeting is recording in the [Muesli](https://github.com/Muesli-HQ/muesli) app, it reads Muesli's live transcript (read-only) and shows a local web page with:
 
-- **Say this / Ask this**: up to two short sentences or questions you could use right now. The ⤢ button on "Say this" makes it wide, above the other blocks, with bigger text (each browser remembers it). The cards of one question are one block with a soft background and a bar on the left, blue, then orange for the next question, then blue again; a card keeps its colour. You may be reading a card aloud, so it stays as it is: in the same question a new card comes only when it adds a point, and has only that point. A later question may use an earlier idea again. Only a wrong fact or number in a card is replaced (the corrected card comes on top of its own block).
+- **Say this / Ask this** gives you up to two short sentences or questions. The ⤢ button makes "Say this" wide, with bigger text above the other blocks. Each browser remembers it. Cards for one question share a colour, alternating blue and orange by question. The first card gives the whole answer, with one exception. If only you know the facts, you get one outline to fill in aloud before you start answering, like “I used [tool] to [task].” The AI fills in what it knows from you, the meeting doc, goals or context file. For “how did you…” it may also suggest a general method. While you answer, new cards add only an important missing point. A later question can use an earlier idea again. A correction to a wrong fact or number goes to the top of its block.
 - **Corrections**: something said that looks wrong, contradicts an earlier statement, has an inconsistent number, or is a commitment with no owner or deadline.
 - **Goals**: you type the meeting's goals; they get checked off as the conversation covers them.
 - **Meeting doc** (optional): a Markdown file you prepared for the meeting (stories, numbers, answers to
@@ -671,9 +671,12 @@ How it works:
   second tap (only its own Allow, the first time). The bar goes away once a device microphone is on or the
   transcript catches up. The log says when a page asked, when a device microphone was turned on or off (device
   and page id), when its first audio came, and when the browser blocked it.
-- **The same speech from two microphones goes in once.** With the capture app, a phone or tablet and Muesli on
-  together, a line of 6 words or more whose words another one already brought in the last 3 minutes is left out
-  (never a line with a rule against AI help), so the AI does not answer the same question twice.
+- **When two microphones hear the same speech**, the call sound (“Others”) takes priority. Up to 6 lines per
+  microphone must match in full, with at least 6 words in all. Hesitations like “uh” can differ. Partial matches
+  and changes like “plan” to “plan A” or “5%” to “-5%” keep both lines. The AI gets a warning about likely repeats.
+  Speech times must be within 6 seconds. For different sources or a missing clock, arrivals within 6 seconds
+  also count, except for a backlog. Rules against AI help always stay. After Clear, a late copy stays hidden
+  and a question asked again later goes in again.
 - **Voices told apart by sound.** One microphone for the whole room hears everyone as one speaker. With
   `MEETING_COPILOT_OWN_SPEAKERS=1` (the default) the server gives each piece of speech a voice print (a 26 MB model,
   about 0.1 s per piece on one core, about 100-150 MB more memory while it records) and groups the pieces by voice:
