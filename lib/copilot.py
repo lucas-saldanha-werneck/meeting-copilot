@@ -872,8 +872,7 @@ class Settings:
         folder = _expand(g("SAY_DIR"))
         if folder:
             try:
-                with os.scandir(folder):
-                    self.say_notes = saynotes.Notes(Path(folder), say_words)
+                self.say_notes = saynotes.Notes(Path(folder), say_words)
             except (OSError, ValueError):
                 self.notices.append(f"MEETING_COPILOT_SAY_DIR not found or unreadable, ignored: {folder}")
 
@@ -3912,12 +3911,31 @@ def fact_terms(texts: list[str], max_terms: int = FACT_MAX_TERMS) -> list[str]:
     return out
 
 
-SAY_FILLER = set("example experience project work worked working use used using give talk share some more "
+SAY_FILLER = set("example project work worked working use used using give talk share some more "
+                 "day going far ready jump hear well like little time most recent "
                  "exemplo experiencia projeto trabalho trabalhou trabalhei usar usou usei".split())
 
 
 def say_words(text: str):
-    return (t for t in fact_words(nfc(text), r"[^\W_]+(?:\+\+)?") if t not in SAY_FILLER)
+    for t in fact_words(nfc(text), r"[^\W_]+(?:\+\+)?"):
+        if t not in SAY_FILLER:
+            yield t[:-2] + "y" if t in ("industrie", "countrie") else t
+
+
+def continues_question(older: str, newer: str) -> bool:
+    """Only join adjacent fragments. A new question often starts without a transcribed stop."""
+    if older.rstrip("\"'”’)]").endswith((".", "?", "!", "…")):
+        return False
+    if re.match(r"(?:(?:and|but|so|now|e)\s+)?(?:what|when|where|which|why|who|how|can|could|would|"
+                r"do|did|are|is|tell|describe|como|qual|quais|quem|quando|onde|voce|pode)\b", fold(newer)):
+        return False
+    links = {"about", "at", "for", "in", "of", "on", "the", "to", "with", "and", "sobre", "com", "de", "em"}
+    last, first = older.split()[-1], newer.split()[0]
+    if fold(last) in links or fold(first) in links or older.endswith((",", "-", "—")):
+        return True
+    # A lower-case continuation, or a name split mid-question ("Pico" / "Azul test").
+    return ((newer[0].islower() and (" " in newer or "?" not in newer))
+            or (last.istitle() and first.istitle() and "?" not in newer))
 
 
 def matching_notes(snap: dict, sent: set[str]) -> list[str]:
@@ -3927,16 +3945,21 @@ def matching_notes(snap: dict, sent: set[str]) -> list[str]:
     for f in reversed(recent(snap["lines"], 30)):
         if after and f.get("spoken_at") and f["spoken_at"] < after:
             continue
+        text = f["text"].strip()
+        if not text:
+            continue
         if f["who"] == "You":
-            if len(own) < 2:
-                own.append(f["text"][-300:])
-        else:
-            if others and f["text"].rstrip().endswith("?"):
+            if others:
                 break
-            others.append(f["text"][-500:])
+            if len(own) < 2:
+                own.append(text[-300:])
+        else:
+            if others and not continues_question(text, others[-1]):
+                break
+            others.append(text[-500:])
             if len(others) == 4:
                 break
-    return S.say_notes.search(" ".join(others), " ".join(own), sent)
+    return S.say_notes.search(" ".join(reversed(others)), " ".join(own), sent)
 
 
 def find_rg() -> str | None:

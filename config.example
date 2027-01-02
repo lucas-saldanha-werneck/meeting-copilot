@@ -29,7 +29,8 @@
 
 # One folder for say cards. Only put in this folder what you would say aloud.
 # Matching passages go to the suggestions AI (.md, .markdown, .txt, including file
-# symlinks). Search and priority folders are separate. Empty turns this off.
+# symlinks). Edits need two stable checks. Search and priority folders are
+# separate. Empty turns this off.
 #MEETING_COPILOT_SAY_DIR=
 
 # Folders the AI may search for facts, separated by : (; on Windows). Empty: none.

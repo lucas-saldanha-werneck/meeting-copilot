@@ -1265,6 +1265,10 @@ class SayNotes(unittest.TestCase):
     def message(self, *parts, seed=True):
         return self.session._message(self.snap(*parts), seed)[0]
 
+    def settle(self):
+        self.notes.refresh()
+        self.notes.refresh()
+
     def test_off_preserves_both_messages_and_system_prompt(self):
         copilot.S = copilot.Settings({"MEETING_COPILOT_SAY_DIR": "  "})
         self.assertEqual(copilot.assist_system(False), copilot.PROMPT_ASSIST + copilot.SAY_RULES)
@@ -1279,7 +1283,7 @@ class SayNotes(unittest.TestCase):
         (self.folder / "work.markdown").write_text(
             distractors + "# Trials\n## Pico Azul\nA warehouse test with 37 bins.\n"
             "## Other\nPico was the code name.", encoding="utf-8")
-        self.notes.refresh()
+        self.settle()
         for seed in (True, False):
             self.session.sent_upto = 0 if seed else 2
             msg = self.message("What did Pico", "Azul test", "at the warehouse?", seed=seed)
@@ -1288,6 +1292,7 @@ class SayNotes(unittest.TestCase):
             self.assertNotIn("units.", msg)
             self.assertNotIn("code name", msg)
         self.assertNotIn(self.head, self.message("What did the warehouse test?"))
+        self.assertIn("37 bins", self.message("What did Pico", "Azul", "test at the warehouse?"))
         self.assertNotIn(self.head, self.message("Pico Azul?", "How about sailboats?"))
         copilot.S.prompt = "My prompt"
         for fmt in (False, True):
@@ -1300,7 +1305,7 @@ class SayNotes(unittest.TestCase):
     def test_acronyms_names_and_own_words(self):
         (self.folder / "tools.txt").write_text(
             "# C++\nCompiler for Áurea.\n# MCP\nConnected to Blue.\n# RAG\nIndexed Blue.\n", encoding="utf-8")
-        self.notes.refresh()
+        self.settle()
         for query, fact in (("C++", "Compiler"), ("aurea", "Compiler"), ("mcp", "Connected"), ("RAG", "Indexed")):
             self.assertIn(fact, self.message(query).split("## NEW")[0])
         snap = self.snap("Blue?")
@@ -1308,6 +1313,64 @@ class SayNotes(unittest.TestCase):
         self.assertIn(self.head + "\n- tools.txt / RAG: Indexed", self.session._message(snap, True)[0])
         snap["lines"][0]["text"] = "Garden?"
         self.assertNotIn(self.head, self.session._message(snap, True)[0])
+
+    def test_previous_topic_stops_at_a_sentence_new_question_or_reply(self):
+        (self.folder / "garden.md").write_text(
+            "# Zinnia\nPacked 15 boxes.\n# Dahlia\nPacked 39 boxes.", encoding="utf-8")
+        self.settle()
+        for first, second in (("Tell me about Zinnia.", "and Dahlia?"),
+                              ("Tell me about Zinnia!", "and Dahlia?"),
+                              ("Tell me about Zinnia", "What about Dahlia?"),
+                              ("Tell me about Zinnia", "And what about Dahlia?"),
+                              ("Tell me about Zinnia", "Dahlia project?"),
+                              ("Tell me about Zinnia", "what about Dahlia?")):
+            msg = self.message(first, second)
+            self.assertIn("39 boxes", msg)
+            self.assertNotIn("15 boxes", msg)
+        for stop in ("", "."):
+            snap = self.snap("Tell me about Zinnia" + stop, "My answer", "and Dahlia?")
+            snap["lines"][1]["who"] = "You"
+            msg = self.session._message(snap, True)[0]
+            self.assertIn("39 boxes", msg)
+            self.assertNotIn("15 boxes", msg)
+
+    def test_small_talk_and_career_questions(self):
+        jobs = "".join(f"## Trial {i}\nI packed {i} crates.\n" for i in range(8))
+        (self.folder / "orchard.md").write_text(
+            f"# Work experience\n## Lark\nI was a planner at Lark.\n{jobs}"
+            "# Day going far ready jump hear well like little time\nBuilt a timer.", encoding="utf-8")
+        self.settle()
+        for q in ("How's your day going so far?", "Are you ready to jump in?", "Can you hear me well?",
+                  "Would you like a little more time to think?"):
+            self.assertNotIn(self.head, self.message("Tell me about Lark", q), q)
+        for q in ("What was your most recent job title?", "Tell me about your career",
+                  "Which industries and countries have you worked in?"):
+            self.assertIn("orchard.md / Work experience /", self.message(q), q)
+        self.assertNotIn(self.head, self.message("Do you have experience with sailboats?"))
+
+    def test_indented_code_cannot_change_a_heading_or_end_front_matter(self):
+        (self.folder / "garden.md").write_text(
+            "\n---\n  ---\nZinnia SECRET1\n    ...\nZinnia SECRET2\n---\n"
+            "   # Private\n    # Public\nZinnia SECRET3\n\t# Public\nZinnia SECRET4\n"
+            "    Title\n===\nZinnia SECRET5\nTitle\n    ===\nZinnia SECRET6\n"
+            "   # Zinnia\nVisible.\n    ## False title\nMore.", encoding="utf-8")
+        (self.folder / "other.md").write_text("+++\n  +++\nZinnia SECRET7", encoding="utf-8")
+        self.settle()
+        msg = self.message("Zinnia?")
+        self.assertIn("garden.md / Zinnia: Visible.", msg)
+        self.assertNotIn("SECRET", msg)
+        self.assertEqual([title for title, _ in self.notes.files["garden.md"][1]], ["Zinnia"])
+        self.assertEqual(self.notes.files["other.md"][1], [])
+
+    def test_split_at_sentence_ends_or_omit_the_whole_sentence(self):
+        first = "A" * 688 + "."
+        denial = "I did not lead the migration."
+        long = "I did not " + "ever " * 150 + "lead the migration."
+        text = f"# Zinnia\n{first} {denial} {long} I packed 13 boxes."
+        self.assertEqual(list(copilot.saynotes.chunks(text)),
+                         [("Zinnia", s) for s in (first, denial, "I packed 13 boxes.")])
+        self.assertEqual(list(copilot.saynotes.chunks(long)), [])
+        self.assertEqual(list(copilot.saynotes.chunks("I did not work with Dr. " + "Fenn " * 160)), [])
 
     def test_allow_list_private_sections_and_markers(self):
         (self.folder / "record.md").write_text(
@@ -1319,7 +1382,7 @@ class SayNotes(unittest.TestCase):
         sub.mkdir()
         for p in (sub / "more.txt", self.root / "search.md", self.folder / ".hidden.md", self.folder / "a.csv"):
             p.write_text("MCP SECRET", encoding="utf-8")
-        self.notes.refresh()
+        self.settle()
         for seed in (True, False):
             msg = self.message("MCP details crates bins?", seed=seed)
             self.assertIn("Public details.", msg)
@@ -1334,16 +1397,16 @@ class SayNotes(unittest.TestCase):
     def test_file_link_is_an_explicit_choice(self):
         outside = self.root / "link-target.md"
         outside.write_text("Zinnia produced 82 units.", encoding="utf-8")
-        self.notes.refresh()
+        self.settle()
         self.assertNotIn(self.head, self.message("Zinnia?"))
         (self.folder / "chosen.md").symlink_to(outside)
-        self.notes.refresh()
+        self.settle()
         self.assertIn("chosen.md: Zinnia produced 82 units.", self.message("Zinnia?"))
 
     def test_failure_success_edit_and_process_replacement_after_clear(self):
         path = self.folder / "facts.txt"
         path.write_text("Zinnia shipped 12 crates.", encoding="utf-8")
-        self.notes.refresh()
+        self.settle()
         s = self.session
         proc = unittest.mock.Mock(stdin=io.StringIO())
         proc.poll.return_value = None
@@ -1368,7 +1431,7 @@ class SayNotes(unittest.TestCase):
             self.assertIn("12 crates", send())
             self.assertNotIn(self.head, send())
             path.write_text("Zinnia shipped 105 crates.", encoding="utf-8")
-            self.notes.refresh()
+            self.settle()
             self.assertIn("105 crates", send())
             self.assertNotIn(self.head, send())
             copilot.E.clears += 1
@@ -1377,7 +1440,7 @@ class SayNotes(unittest.TestCase):
 
     def test_one_shot_and_log(self):
         (self.folder / "trial.md").write_text("Zinnia shipped 107 crates.", encoding="utf-8")
-        self.notes.refresh()
+        self.settle()
         copilot.S.persistent = False
         copilot.S.confirm_ai = False
         copilot.E.meeting = {"id": 5, "title": "Trial", "start": ""}
@@ -1402,38 +1465,95 @@ class SayNotes(unittest.TestCase):
         self.assertIn("SAY_DIR", str(denied.notices))
         p = self.folder / "fact.md"
         p.write_text("Zinnia 11", encoding="utf-8")
-        self.notes.refresh()
-        p.write_text("Zinnia 222", encoding="utf-8")
+        self.settle()
+        self.assertIn("Zinnia 11", self.message("Zinnia?"))
         with unittest.mock.patch("builtins.open", side_effect=PermissionError):
             self.notes.refresh()
-            self.assertIn("Zinnia 11", self.message("Zinnia?"))
+            self.assertNotIn(self.head, self.message("Zinnia?"))
         self.notes.refresh()
-        self.assertIn("Zinnia 222", self.message("Zinnia?"))
+        self.assertIn("Zinnia 11", self.message("Zinnia?"))
+        p.write_bytes(b"Zinnia \xff")
+        self.settle()
+        self.assertNotIn(self.head, self.message("Zinnia?"))
+        p.write_text("Zinnia 23 crates", encoding="utf-8")
+        self.settle()
+        self.assertIn("23 crates", self.message("Zinnia?"))
         p.unlink()
         self.notes.refresh()
         self.assertNotIn(self.head, self.message("Zinnia?"))
 
+    def test_startup_loads_old_files_and_waits_for_recent_writes(self):
+        path = self.folder / "before.md"
+        path.write_text("Zinnia 17", encoding="utf-8")
+        earlier = time.time() - 10
+        os.utime(path, (earlier, earlier))
+        fresh = self.folder / "writing.txt"
+        fresh.write_text("Dahlia 5", encoding="utf-8")
+        copilot.S = copilot.Settings({"MEETING_COPILOT_SAY_DIR": str(self.folder)})
+        notes = copilot.S.say_notes
+        self.assertIn("Zinnia 17", self.message("Zinnia?"))
+        self.assertNotIn(self.head, self.message("Dahlia?"))
+        fresh.write_text("Dahlia 52", encoding="utf-8")
+        notes.refresh()
+        self.assertNotIn(self.head, self.message("Dahlia?"))
+        notes.refresh()
+        self.assertIn("Dahlia 52", self.message("Dahlia?"))
+
+    def test_wait_for_stable_scans_and_recheck_around_read(self):
+        path = self.folder / "facts.md"
+        path.write_text("Zinnia 17", encoding="utf-8")
+        self.notes.refresh()
+        self.assertNotIn(self.head, self.message("Zinnia?"))
+        self.notes.refresh()
+        self.assertIn("Zinnia 17", self.message("Zinnia?"))
+        path.write_text("Zinnia 123", encoding="utf-8")
+        self.notes.refresh()
+        self.assertNotIn(self.head, self.message("Zinnia?"))
+        # Same size, new mtime while the reader has the file open.
+        real_open = open
+
+        @contextlib.contextmanager
+        def changing_file(*args):
+            with real_open(*args) as f:
+                def read(size):
+                    data = f.read(size)
+                    later = path.stat().st_mtime + 10
+                    os.utime(path, (later, later))
+                    return data
+                yield types.SimpleNamespace(fileno=f.fileno, read=read)
+
+        with unittest.mock.patch("builtins.open", changing_file):
+            self.notes.refresh()
+        self.assertNotIn(self.head, self.message("Zinnia?"))
+        self.notes.refresh()
+        self.assertNotIn(self.head, self.message("Zinnia?"))
+        self.notes.refresh()
+        self.assertIn("Zinnia 123", self.message("Zinnia?"))
+
     def test_background_check_same_size_edit_and_folder_loss(self):
         path = self.folder / "facts.md"
         path.write_text("Zinnia 17", encoding="utf-8")
+        self.settle()
         # Step through the loader's waits without a real timer or thread.
         def tick(seconds):
             self.assertGreaterEqual(seconds, 3)
-            if not path.exists():
+            if sleep.call_count == 4:
                 self.assertNotIn(self.head, self.message("Zinnia?"))
                 raise StopIteration
-            if path.read_text(encoding="utf-8") == "Zinnia 17":
+            if sleep.call_count == 1:
                 with unittest.mock.patch("builtins.open", side_effect=AssertionError("disk read in round")):
                     self.assertIn("Zinnia 17", self.message("Zinnia?"))
                 later = path.stat().st_mtime + 10
                 path.write_text("Zinnia 19", encoding="utf-8")
                 os.utime(path, (later, later))
+            elif sleep.call_count == 2:
+                self.assertNotIn(self.head, self.message("Zinnia?"))
             else:
                 self.assertIn("Zinnia 19", self.message("Zinnia?"))
                 path.unlink()
                 self.folder.rmdir()
 
-        with unittest.mock.patch.object(time, "sleep", side_effect=tick), \
+        with unittest.mock.patch.object(time, "sleep", side_effect=tick) as sleep, \
                 contextlib.redirect_stdout(io.StringIO()) as log, self.assertRaises(StopIteration):
             self.notes.watch()
         self.assertIn("SAY_DIR", log.getvalue())
@@ -1443,17 +1563,17 @@ class SayNotes(unittest.TestCase):
         for i in range(8):
             (self.folder / f"{i}.md").write_text(f"Pattern{i} " + "a" * 400, encoding="utf-8")
         with unittest.mock.patch.object(notes, "MAX_FILES", 5):
-            self.notes.refresh()
+            self.settle()
             self.assertEqual(len(self.notes.files), 5)
         with unittest.mock.patch.object(notes, "MAX_BYTES", 900):
-            self.notes.refresh()
+            self.settle()
             self.assertEqual(len(self.notes.files), 2)
-        self.notes.refresh()
+        self.settle()
         query = " ".join(f"Pattern{i}" for i in range(8))
         block = self.message(query).split("## NEW")[0].split(self.head)[1]
         self.assertEqual(block.count("\n- "), 4)
         (self.folder / "long.txt").write_text("# Large\n" + "b" * 510 + "\n\n- " + "c" * 2400, encoding="utf-8")
-        self.notes.refresh()
+        self.settle()
         chunks = self.notes.files["long.txt"][1]
         self.assertEqual(chunks[0], ("Large", "b" * 510))
         self.assertTrue(all(len(body) <= 700 for _, body in chunks))
@@ -1463,7 +1583,7 @@ class SayNotes(unittest.TestCase):
     def test_two_mb_in_memory(self):
         plain = "Crates from the orange orchard were packed in boxes.\n" * 40000
         (self.folder / "fruit.txt").write_bytes((plain + "\n# Kestrel\nShipped 48 crates.").encode())
-        self.notes.refresh()
+        self.settle()
         self.assertGreaterEqual(len(plain), 2_000_000)
         start = time.perf_counter()
         msg = self.message("How many crates from the orange orchard did Kestrel ship?")
