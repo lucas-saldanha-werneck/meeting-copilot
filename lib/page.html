@@ -26,6 +26,13 @@
   .item small { color: var(--dim); margin-left: 6px; }
   .new { animation: flash 2.5s ease-out; }
   @keyframes flash { from { background: #2a3140; } to { background: transparent; } }
+  /* "Say this": the cards of one question are one block; the next question's block has the other look */
+  #say .q { --bar: #7cc4ff; --tint: rgba(124, 196, 255, .14); background: var(--tint); border-left: 4px solid var(--bar); border-radius: 6px; padding: 0 10px; }
+  #say .q.odd { --bar: #ffb35c; --tint: rgba(255, 179, 92, .14); }
+  #say .q + .q { margin-top: 10px; }
+  #say .q .item { border-top-color: rgba(255, 255, 255, .12); }
+  #say .q .item:first-child { border-top: 0; }
+  #say .q small { color: #b4bac6; }
   #say h2 { color: var(--say); } #ask h2 { color: var(--ask); }
   #wide { float: right; background: none; color: var(--dim); min-width: 44px; min-height: 44px; padding: 0; margin: -14px -12px -14px 0; font-size: 18px; line-height: 1; }
   /* wide: "Say this" on top, the whole width of the window; flex so the other blocks still fill their row */
@@ -224,15 +231,21 @@ const seen = new Set();
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const hhmm = ts => new Date(ts * 1000).toTimeString().slice(0, 5);
 
-function list(id, items, render, emptyText = "nothing yet") {
+// block (optional): items next to each other with the same block(it) number go in one box, odd or even
+function list(id, items, render, emptyText = "nothing yet", block = null) {
   const el = document.querySelector(`#${id} .list`);
   if (!items.length) { el.innerHTML = `<div class="empty">${esc(emptyText)}</div>`; return; }
+  let open = null;
   el.innerHTML = items.slice().reverse().map(it => {
     const key = id + it.ts + (it.text || it.quote || it.markdown || "");
     const cls = seen.has(key) ? "item" : "item new";
     seen.add(key);
-    return `<div class="${cls}">${render(it)}</div>`;
-  }).join("");
+    const html = `<div class="${cls}">${render(it)}</div>`, b = block && block(it);
+    if (!block || b === open) return html;
+    const end = open === null ? "" : "</div>";
+    open = b;
+    return `${end}<div class="q${b % 2 ? " odd" : ""}">${html}`;
+  }).join("") + (open === null ? "" : "</div>");
 }
 
 let editing = false;
@@ -312,7 +325,7 @@ async function refresh(wait) {
     `<span><b>${m.questions}</b> questions</span><span><b>${m.wpm}</b> words/min</span>` +
     (m.monologue_s >= 30 ? `<span>monologue <b>${m.monologue_s}s</b></span>` : "");
 
-  list("say", e.say, it => `${esc(it.text)}<small>${hhmm(it.ts)}</small>`);
+  list("say", e.say, it => `${esc(it.text)}<small>${hhmm(it.ts)}</small>`, "nothing yet", it => it.q || 0);
   list("ask", e.ask, it => `${esc(it.text)}<small>${hhmm(it.ts)}</small>`);
   list("corrections", e.corrections, it =>
     `<div class="quote">"${esc(it.quote)}"</div><div>${esc(it.problem)}</div><div>→ ${esc(it.suggestion)}<small>${hhmm(it.ts)}</small></div>`);

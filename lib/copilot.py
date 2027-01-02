@@ -57,7 +57,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.42.1"
+__version__ = "0.43.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1348,10 +1348,27 @@ Rules:
 - 0 to 2 items per list. Silence is normal: empty list when the user does not need help.
 - Each item in say, ask and corrections ties to something in the NEW part. BEFORE is only context.
 - Short sentences (max. 20 words), first person, in the language the meeting is using.
-- Never repeat or rephrase an item from the ALREADY SHOWN list, with one exception: a say item on the list
-  starts with an id like [s3] (on later turns the same ids come under "SAY THIS NOW ON THE USER'S SCREEN"). When a new say item is about the SAME subject as one of them (a better or
-  updated way to say it), give it as {"text": ..., "replaces": "s3"} and it takes that item's place on the
-  user's screen. A new subject has no "replaces". One card per subject.
+- Never repeat or rephrase an item from the ALREADY SHOWN list (the rules for say items are below).
+"""
+
+# Closes every suggestions prompt, yours (MEETING_COPILOT_PROMPT_FILE) too: the page groups the say cards by question
+# and never changes one the user may be reading aloud, so the AI has to mark a new question and write only additions.
+SAY_RULES = """
+## Say cards
+The user reads the say cards aloud while talking. The cards on the screen are listed with their ids, like [s3];
+"(now)" after the id = a card of the question being answered now.
+- "new_question": true when the NEW part opens another question or topic than the one being answered now: the
+  other person asks something else (a follow-up question counts), or moves on. Give it even when "say" is empty, and write the say items for
+  the new question only. Leave it out for the rest of a question that had only begun, for small talk ("thank
+  you", "take your time"), and while the user is still answering.
+- In the question being answered now, the (now) cards stay as they are. Give a say item only when it adds a point
+  that none of them has, and write ONLY the added point, as a short sentence to say right after them. Never
+  restate, sum up, reword or lead in with what they already say. Example: (now) "I'd protect quality on the
+  critical items and tell the client early." Wrong: "I'd protect quality, tell the client early, and sample the
+  rest." Right: "And I'd sample the rest of the batch." Nothing to add: "say": [].
+- A later question may use an idea of an earlier one again when its answer needs it.
+- "replaces": "s3" only to correct a wrong fact or number in that card; the item is then the whole corrected
+  sentence. Never to improve the wording.
 """
 
 PROMPT_DATA = """You are a silent fact assistant in the user's live meeting.
@@ -1373,11 +1390,13 @@ Output:
 SCHEMA_ASSIST = {
     "type": "object",
     "properties": {
+        "new_question": {"type": "boolean",
+                         "description": "true when the NEW part opens another question or topic; else omit"},
         "say": {"type": "array", "items": {
             "type": "object",
             "properties": {"text": {"type": "string"},
                            "replaces": {"type": "string",
-                                        "description": "id like s3 of a SHOWN say item on the same subject; omit for a new subject"}},
+                                        "description": "id like s3 of a SHOWN say item with a wrong fact or number; else omit"}},
             "required": ["text"]}},
         "ask": {"type": "array", "items": {"type": "string"}},
         "corrections": {
@@ -1688,10 +1707,10 @@ def assist_prompt() -> str:
 
 
 def assist_system(images: bool, fmt: bool = False) -> str:
-    """The suggestions system prompt: your prompt, the picture note, the answer format, and last the firm
+    """The suggestions system prompt: your prompt, the picture note, the say-card rules, the answer format, and last the firm
     language order (the last thing the AI reads, so earlier cards in another language do not win)."""
     base = personalize(S.prompt or PROMPT_ASSIST, language_last=False, tail_language=False)
-    return (base + (IMAGES_NOTE if images else "") + (ASSIST_FORMAT if fmt else "")
+    return (base + (IMAGES_NOTE if images else "") + SAY_RULES + (ASSIST_FORMAT if fmt else "")
             + (f"\n{language_text()}\n" if S.language else ""))
 
 
@@ -1819,7 +1838,9 @@ class State:
         self.muesli_last = 0              # the last Muesli line read (its id in Muesli's database)
         self.goal = ""
         self.goals: list[dict] = []       # {text, covered}
-        self.say: list[dict] = []         # {text, ts, id}: id "s1", "s2"... is what a later answer names in "replaces"
+        self.say: list[dict] = []         # {text, ts, id, q}: id "s1", "s2"... is what a later answer names in
+        #                                   "replaces"; q = the number of the question it answers (its look: odd or even)
+        self.say_q = 0                    # the question being answered now
         self.say_seq = 0
         self.say_gone: list[str] = []     # texts a replacement took off the page: they do not come back as new cards
         self.ask: list[dict] = []
@@ -1965,7 +1986,7 @@ class State:
                 "goal": self.goal,
                 "goals": self.goals,
                 **doc_public(),
-                "say": last(self.say, 12),
+                "say": last(self.say, SAY_SHOWN),
                 "ask": last(self.ask, 12),
                 "corrections": last(self.corrections, 10),
                 "data": last(self.data, 10),
@@ -2897,25 +2918,84 @@ def similar(a: str, b: str) -> bool:
     return a == b or SequenceMatcher(None, a, b).ratio() > 0.72
 
 
+# words that carry no idea of their own, in English and Portuguese, for said_words
+SAY_STOP = frozenset((
+    "a an and the of to in on at for from with by as is are was were be been am it its it's this that these those "
+    "i i'd i'll i'm i've me my we we'd we'll we're we've our you your they them their he she his her so then also "
+    "just yes sure or but if can could would will do does did have has had into out up over per each any all more "
+    "o os um uma de da dos das em na nos nas e ou que se por para pra com eu meu minha voce ele ela eles isso esse "
+    "essa este esta ja tambem mais mas sim foi ser era sao ao aos como").split())
+SAY_NOT = frozenset(("no", "not", "never", "without", "nao", "nunca", "sem", "nem"))
+
+
+def said_words(text: str) -> set[str]:
+    """The words of a card that carry its idea: no accents, endings cut, so "tracking" and "tracks" are one."""
+    t = unicodedata.normalize("NFKD", text.lower().replace("\u2019", "'"))
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    out = set()
+    for w in re.findall(r"[^\W_]+(?:'[^\W_]+)?", t):
+        if w.endswith("n't"):
+            out.add("not")
+        elif w in SAY_NOT or w[0].isdigit():
+            out.add(w)
+        elif w not in SAY_STOP:
+            out.add(re.sub(r"(?:ing|ed|es|s|e)$", "", w)[:6])
+    return out
+
+
+def same_say(a: str, b: str) -> bool:
+    """Nearly the same sentence with the same numbers ("by the 15th" and "by the 22nd" are two)."""
+    return similar(a, b) and re.findall(r"\d+", a) == re.findall(r"\d+", b)
+
+
+def repeats(text: str, shown: list[str]) -> bool:
+    """Does a new say card only say again what one card of its question says? Nearly the same sentence, or nearly
+    all its words in that card. The AI is asked for additions only (SAY_RULES): this is the net below it, kept
+    narrow (a new number, a negation or a few new words let the card through) so that no new point is lost."""
+    new = said_words(text)
+    for x in shown:
+        if same_say(text, x):
+            return True
+        left = new - said_words(x)
+        if new and not any(w in SAY_NOT or w[0].isdigit() for w in left) \
+                and len(left) <= (0.3 * len(new) if len(new) >= 6 else 0):
+            return True
+    return False
+
+
 def live_cards(items: list[dict]) -> list[dict]:
     """The cards a Clear has not taken off the page."""
     return [d for d in items if not d.get("cleared")]
 
 
+SAY_SHOWN = 12   # the newest say cards on the page
+
+
 def say_ids() -> None:
-    """Gives every shown say item an id (items from a saved session have none). Call with E.lock held."""
+    """Gives every shown say item an id and a question (items from a saved session may have none). Call with
+    E.lock held."""
     for d in E.say:
+        d.setdefault("q", 0)
         if not d.get("id"):
             E.say_seq += 1
             d["id"] = f"s{E.say_seq}"
 
 
-def apply_say(items, ts: float) -> None:
-    """Puts the "say" of an answer on the page. An item is a string or {"text", "replaces": id}: with the id of
-    a shown say item (same subject) it takes that card's place as the newest one (one card per subject, the
-    latest wording); otherwise it is a new card unless it nearly repeats one shown. Two changes at most.
-    Call with E.lock held."""
+def say_lines() -> list[str]:
+    """The say cards as the AI gets them: id, "(now)" for the question being answered now, text. Call with
+    E.lock held."""
+    return [f"[{d['id']}]{' (now)' if d['q'] == E.say_q else ''} {d['text']}" for d in live_cards(E.say)[-15:]]
+
+
+def apply_say(items, ts: float, new_question: bool = False) -> None:
+    """Puts the "say" of an answer on the page. new_question: the cards from here on are of another question (the
+    page shows each question's cards as one block). An item is a string or {"text", "replaces": id}. Without an
+    id it is a new card, unless it repeats one of the same question: the card on the page stays as it is, as the
+    user may be reading it. With the id of a card on the page (a corrected fact) it takes that card's place, as
+    the newest of its own question. Two changes at most. Call with E.lock held."""
     say_ids()
+    if new_question and any(d["q"] == E.say_q for d in E.say):
+        E.say_q += 1
     done, used = 0, set()
     for it in items or []:
         if done >= 2:
@@ -2926,23 +3006,28 @@ def apply_say(items, ts: float) -> None:
         text = str(it or "").strip()
         if not text:
             continue
-        if any(similar(text, g) for g in E.say_gone[-30:]):
+        if any(same_say(text, g) for g in E.say_gone[-30:]):
             continue
-        # a card taken off the page by Clear is not replaced: the text is a new card
-        old = next((d for d in E.say if rid and d["id"] == rid and rid not in used and not d.get("cleared")), None)
+        # a card no longer on the page (Clear, or too old) is not replaced: the text is a new card
+        old = next((d for d in live_cards(E.say)[-SAY_SHOWN:] if rid and d["id"] == rid and rid not in used), None)
+        q = old["q"] if old is not None else E.say_q
+        same = [d["text"] for d in live_cards(E.say) if d["q"] == q and d is not old]
         if old is not None:
-            if similar(text, old["text"]) or any(
-                    similar(text, d["text"]) for d in E.say if d is not old and not d.get("cleared")):
+            if any(same_say(text, x) for x in [old["text"], *same]):
                 continue
             used.add(rid)
             E.say_gone.append(old["text"])
             E.say.remove(old)
-            E.say.append({"text": text, "ts": ts, "id": old["id"]})
-            done += 1
-        elif not any(similar(text, d["text"]) for d in E.say if not d.get("cleared")):
+            card = {"text": text, "ts": ts, "id": old["id"], "q": q}
+        else:
+            if repeats(text, same):
+                continue
             E.say_seq += 1
-            E.say.append({"text": text, "ts": ts, "id": f"s{E.say_seq}"})
-            done += 1
+            card = {"text": text, "ts": ts, "id": f"s{E.say_seq}", "q": q}
+        # the cards of one question stay together
+        at = max((i for i, d in enumerate(E.say) if d["q"] <= q), default=-1) + 1
+        E.say.insert(at, card)
+        done += 1
 
 
 def fresh(items: list[str], shown: list[dict]) -> list[str]:
@@ -3081,8 +3166,8 @@ CREDIT = Credit()
 # Added to the suggestions prompt on the kept-open process: plain JSON in the text is one model turn, where
 # --json-schema costs a second one (measured 2.2 s against 2.6 s per round, 12 of 12 parsed in both).
 ASSIST_FORMAT = (
-    "\nAnswer with ONE JSON object and nothing else (no prose, no code fence), with exactly these keys: "
-    '{"say": [{"text": string, "replaces": string (optional)}], "ask": [string], "corrections": [{"quote": string, "problem": string, '
+    "\nAnswer with ONE JSON object and nothing else (no prose, no code fence), with these keys: "
+    '{"new_question": true (only when it is one), "say": [{"text": string, "replaces": string (optional)}], "ask": [string], "corrections": [{"quote": string, "problem": string, '
     '"suggestion": string}], "goals_covered": [integer]}. Keep every item short: about 20 words at most.\n'
     "Each new user message brings only what was said since the previous one; the earlier messages are the "
     "meeting so far. Never repeat an item you already gave.\n")
@@ -3522,7 +3607,7 @@ def assist_round(queued: float | None = None) -> None:
         seen = E.assist_seen
         say_ids()
         # what Clear took off the page does not go to the AI either
-        say_cards = [f"[{d['id']}] {d['text']}" for d in [d for d in E.say if not d.get("cleared")][-15:]]
+        say_cards = say_lines()
         shown = (say_cards + [d["text"] for d in live_cards(E.ask)[-15:]]
                  + [c["quote"] for c in live_cards(E.corrections)[-10:]])
         dsnap = DOC.get()   # one read for the text and its signature (the doc may be read again meanwhile)
@@ -3610,7 +3695,7 @@ def assist_round(queued: float | None = None) -> None:
             for fr in used:
                 if fr["id"] > frames_seen:
                     E.frames_used[fr["source"]] = E.frames_used.get(fr["source"], 0) + 1
-        apply_say(r.get("say"), ts)
+        apply_say(r.get("say"), ts, r.get("new_question") is True)
         for t in fresh(r.get("ask", []) or [], live_cards(E.ask)):
             E.ask.append({"text": t, "ts": ts})
         for c in (r.get("corrections", []) or [])[:2]:
@@ -6738,6 +6823,14 @@ def _span(f: dict) -> tuple[float, float]:
     return f["spoken_at"] - dur, f["spoken_at"]
 
 
+def heard_by(t0: float, t1: float, t: float) -> tuple[float, float]:
+    """An engine's (from, to) for a line that came at t, never in the future. An engine counts the audio it got, and
+    that count can run ahead of the clock (2 minutes after 9 in one meeting): then no other microphone's line for
+    the same speech matches its time any more, and every one goes in twice."""
+    ahead = max(0.0, t1 - t)
+    return t0 - ahead, t1 - ahead
+
+
 def _held(span: tuple[float, float], spans: list[tuple[float, float]]) -> bool:
     """Is most of `span` (or its moment, when it has no length) inside the other source's lines?"""
     a0, a1 = span
@@ -6878,6 +6971,7 @@ class OwnTranscription:
     # -- lines from an engine
     def on_text(self, text: str, t0: float, t1: float, engine: str, speaker: int | None = None) -> None:
         t = now()
+        t0, t1 = heard_by(t0, t1, t)
         start = parse_iso((E.meeting or {}).get("start"))
         base = start.timestamp() if start else t0
         line = {"id": 0, "who": "You", "text": text, "start": round(t0 - base, 2), "end": round(t1 - base, 2),
@@ -7504,6 +7598,7 @@ class NativeCapture:
                 pe.stop()
             CHANGES.bump()
             return
+        t0, t1 = heard_by(t0, t1, t)
         who = next(w for c, w in CAPTURE_CHANNELS.values() if c == ch)
         start = parse_iso((E.meeting or {}).get("start"))
         base = start.timestamp() if start else t0
@@ -8277,14 +8372,39 @@ def read_new_lines(con: sqlite3.Connection, meeting_id: int) -> None:
         add_lines(OWN.muesli_lines(lines, t), t)
 
 
+TWICE_S = 180      # how far back another microphone's line may already hold the same words
+TWICE_WORDS = 6    # a shorter line ("Yes, of course, on Friday.") is never taken for a repeat
+
+
+def heard_twice(f: dict, lines: list[dict], t: float) -> bool:
+    """Does the list already hold this speech from another microphone (Muesli, the capture app, a phone or tablet)?
+    Two of them hear the same room and cut it in other places, so the times alone let some lines in twice, and the
+    AI then answers the same question again. By the words: most pairs of neighbours are in the other ones' lines. A
+    line with a rule against AI help always goes in (ai_rules reads the list)."""
+    def pairs(x: dict) -> list[tuple[str, str]]:
+        w = re.findall(r"\w+", str(x.get("text") or "").lower())
+        return list(zip(w, w[1:]))
+    mine = pairs(f)
+    if len(mine) < TWICE_WORDS - 1 or AI_RULE_RE.search(str(f.get("text") or "")):
+        return False
+    src, held = f.get("src") or "muesli", set()
+    for x in reversed(lines):
+        if t - (x.get("seen_at") or 0) > TWICE_S:
+            break
+        if (x.get("src") or "muesli") != src:
+            held.update(pairs(x))
+    return sum(p in held for p in mine) >= 0.75 * len(mine)
+
+
 def add_lines(lines: list[dict], t: float) -> None:
     """New transcript lines (Muesli's, or the own transcription's) go into the one list the AI reads. Each gets the
     next line id: Muesli's own id while only Muesli writes (its ids only grow), the next number after the last
-    line when the own transcription wrote in between."""
+    line when the own transcription wrote in between. Speech another microphone already brought is left out."""
     if not lines:
         return
     with E.lock:
         first = E.last_id == 0
+        all_lines, lines = lines, [f for f in lines if not heard_twice(f, E.lines, t)]
         for f in lines:
             f["id"] = max(E.last_id + 1, int(f.get("id") or 0))
             E.last_id = f["id"]
@@ -8296,7 +8416,7 @@ def add_lines(lines: list[dict], t: float) -> None:
             E.lag = {"s": round(max(0.0, t - f["spoken_at"]), 1), "at": t, "src": f.get("src") or "muesli"}
     CHANGES.bump()
     try:
-        voice_lines(lines, first, t)
+        voice_lines(all_lines, first, t)   # a line left out may be the one that caught the question word
     except Exception as ex:   # a spoken question never stops the reading of the transcript
         error(f"spoken question: {ex}")
 
