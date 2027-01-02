@@ -271,9 +271,9 @@ class Logic(unittest.TestCase):
         e = copilot.E
         copilot.apply_say(["Let us fix the launch date on the 15th.", "Ask legal to review the contract."], 1.0)
         self.assertEqual([d["id"] for d in e.say], ["s1", "s2"])
-        # same subject, other words: takes the card's place and becomes the newest, same id
+        # a corrected fact: takes the card's place and becomes the newest of its question, same id
         copilot.apply_say([{"text": "Propose the 22nd for launch, the 15th is too tight.", "replaces": "s1"}], 2.0)
-        self.assertEqual([(d["id"], d["ts"]) for d in e.say], [("s2", 1.0), ("s1", 2.0)])
+        self.assertEqual([(d["id"], d["ts"], d["q"]) for d in e.say], [("s2", 1.0, 0), ("s1", 2.0, 0)])
         self.assertEqual(e.say[-1]["text"], "Propose the 22nd for launch, the 15th is too tight.")
         # a new subject (no replaces), a plain string and an unknown id all add a card
         copilot.apply_say([{"text": "Name an owner for the budget."}], 3.0)
@@ -293,6 +293,95 @@ class Logic(unittest.TestCase):
         copilot.apply_say([{"text": "Name an owner for the budget!", "replaces": "s1"}], 5.0)
         copilot.apply_say([{"text": "Name an owner for the budget", "replaces": "s2"}], 5.0)
         self.assertEqual(e.say, before)
+
+    def say_state(self):
+        self.addCleanup(setattr, copilot, "E", copilot.E)
+        copilot.E = copilot.State()
+        return copilot.E
+
+    def test_say_cards_are_grouped_by_question_and_keep_their_group(self):
+        e = self.say_state()
+        qs = lambda: [(d["id"], d["q"]) for d in e.public()["say"]]  # noqa: E731
+        copilot.apply_say(["Three trucks are ready."], 1.0, True)          # the first question: no empty group before it
+        copilot.apply_say(["And the fourth comes on Monday."], 2.0)
+        copilot.apply_say([], 3.0, True)                                     # a new question, its cards come later
+        copilot.apply_say([], 3.5, True)                                     # said again for the rest of its words
+        self.assertEqual(qs(), [("s1", 0), ("s2", 0)])
+        copilot.apply_say(["The paint dries in 4 hours."], 4.0)
+        self.assertEqual(qs(), [("s1", 0), ("s2", 0), ("s3", 1)])
+        # a corrected number in a card of the earlier question stays in that question's block, with its look
+        copilot.apply_say([{"text": "Four trucks are ready, not 3.", "replaces": "s1"}], 5.0)
+        self.assertEqual(qs(), [("s2", 0), ("s1", 0), ("s3", 1)])
+        self.assertEqual([x.split(" ", 2)[:2] for x in copilot.say_lines()],
+                         [["[s2]", "And"], ["[s1]", "Four"], ["[s3]", "(now)"]])
+        with contextlib.redirect_stdout(io.StringIO()):
+            e.clear_screen()
+        copilot.apply_say(["The gate opens at 7."], 6.0, True)
+        self.assertEqual(qs(), [("s4", 2)])
+        self.assertEqual([d["q"] for d in e.public(full=True)["say"]], [0, 0, 1, 2])   # the cleared ones too
+
+    def test_say_keeps_the_first_card_and_drops_its_repeat_in_the_same_question(self):
+        e = self.say_state()
+        first = "I'd protect the fragile crates first and call the buyer early about the delay."
+        copilot.apply_say([first], 1.0)
+        copilot.apply_say(["I'd call the buyer early and protect the fragile crates first."], 2.0)
+        self.assertEqual([(d["text"], d["ts"]) for d in e.say], [(first, 1.0)])
+        # an addition shows, also a short one, one with a number, and one that says the opposite
+        adds = ["And I'd weigh the rest of the crates.", "And I'd call the buyer twice.",
+                "I'd call the buyer early about the 12 fragile crates and the delay.",
+                "I'd not protect the fragile crates first."]
+        for i, t in enumerate(adds):
+            copilot.apply_say([t], 3.0 + i)
+        self.assertEqual([d["text"] for d in e.say], [first, *adds])
+        copilot.apply_say(["I'd protect the fragile crates first and call the buyer early."], 9.0, True)
+        self.assertEqual((len(e.say), e.say[-1]["q"]), (6, 1))             # another question may need it again
+
+    def test_say_corrects_a_number_more_than_once(self):
+        e = self.say_state()
+        copilot.apply_say(["The crates weigh 15 kilos each."], 1.0)
+        for i, n in enumerate((22, 25)):
+            copilot.apply_say([{"text": f"The crates weigh {n} kilos each.", "replaces": "s1"}], 2.0 + i)
+        self.assertEqual([d["text"] for d in e.say], ["The crates weigh 25 kilos each."])
+        copilot.apply_say(["The crates weigh 15 kilos each!"], 5.0)        # the wrong one does not come back
+        self.assertEqual(len(e.say), 1)
+
+    def test_say_rules_reach_the_ai_with_your_own_prompt_too(self):
+        self.addCleanup(setattr, copilot, "S", copilot.S)
+        copilot.S = copilot.Settings({})
+        for own in ("", "My own prompt: say and ask."):
+            copilot.S.prompt = own
+            for fmt in (True, False):
+                self.assertIn(copilot.SAY_RULES, copilot.assist_system(False, fmt=fmt))
+        self.assertIn('"new_question"', copilot.ASSIST_FORMAT)
+        self.assertIn("new_question", copilot.SCHEMA_ASSIST["properties"])
+        self.assertNotIn("new_question", copilot.SCHEMA_ASSIST["required"])
+
+    def test_the_same_speech_from_two_microphones_goes_in_once(self):
+        e = self.say_state()
+        add = lambda text, t, src=None: copilot.add_lines(  # noqa: E731
+            [{"who": "Others", "text": text, "start": t, "end": t + 3, "seen_at": t, **({"src": src} if src else {})}], t)
+        with unittest.mock.patch.object(copilot, "voice_lines") as voice:
+            add("When does the blue truck leave", 1000.0, "native")
+            add("the harbour on Friday morning?", 1002.0, "native")
+            add("When does the blue truck leave the harbour on Friday?", 1009.0)     # Muesli, cut in another place
+            self.assertEqual(len(e.lines), 2)
+            self.assertEqual(voice.call_count, 3)                                    # still read for a spoken question
+            add("When does the blue truck leave the harbour on Sunday evening with the crates?", 1010.0)
+            add("Yes, on Friday.", 1011.0)                                           # short: never left out
+            add("the harbour on Friday morning?", 1012.0, "native")                  # the same microphone: said again
+            self.assertEqual(len(e.lines), 5)
+            add("When does the blue truck leave the harbour on Friday?", 1400.0)     # minutes later: said again
+            self.assertEqual(len(e.lines), 6)
+            rule = "Please avoid using external tools, including AI agents"
+            add(rule, 1500.0, "native")
+            add(rule, 1501.0)
+            self.assertEqual(len(e.ai_rules()), 2)                                   # a rule against AI always goes in
+        ids = [f["id"] for f in e.lines]
+        self.assertEqual(ids, sorted(set(ids)))
+
+    def test_an_engine_clock_that_runs_ahead_is_held_to_now(self):
+        self.assertEqual(copilot.heard_by(95.0, 99.0, 100.0), (95.0, 99.0))
+        self.assertEqual(copilot.heard_by(220.0, 224.0, 100.0), (96.0, 100.0))
 
     def test_clear_takes_the_cards_and_lines_off_the_page_only(self):
         old_e, old_s = copilot.E, copilot.S
@@ -896,7 +985,7 @@ class Config(unittest.TestCase):
                 copilot.language_text() + "\n\nKeep the word EMPTY in English, as is."))
             self.assertTrue(copilot.personalize("Look in {language}.").rstrip().endswith(copilot.language_text()))
             copilot.S = copilot.Settings({})
-            self.assertEqual(copilot.assist_system(False), copilot.PROMPT_ASSIST)   # no language: unchanged
+            self.assertEqual(copilot.assist_system(False), copilot.PROMPT_ASSIST + copilot.SAY_RULES)   # no language
         finally:
             copilot.S = old
 
@@ -6212,6 +6301,13 @@ class RemoteAI(unittest.TestCase):
         self.assertIn('localStorage.setItem("sayWide"', page)
         self.assertIn('getElementById("wide").onclick', page)
 
+    def test_page_shows_each_question_of_say_this_as_one_block(self):
+        with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn('"nothing yet", it => it.q || 0)', page)
+        self.assertEqual(page.count("it => it.q"), 1)                 # only "Say this"
+        self.assertIn("#say .q.odd {", page)
+
     def test_page_has_the_model_buttons_and_clear(self):
         with open(os.path.join(ROOT, "lib", "page.html"), encoding="utf-8") as f:
             page = f.read()
@@ -6731,7 +6827,7 @@ class Live(unittest.TestCase):
         self.assertTrue(wait_for(lambda: (self.state() or {}).get("say")), self.log())
         a = [c for c in self.claude_calls() if is_assist(c)][0]["argv"]
         prompt = a[a.index("--append-system-prompt") + 1]
-        self.assertEqual(prompt, "MY PROMPT: give say and ask in Spanish." + copilot.ASSIST_FORMAT
+        self.assertEqual(prompt, "MY PROMPT: give say and ask in Spanish." + copilot.SAY_RULES + copilot.ASSIST_FORMAT
                          + "\nWrite every item in Spanish, whatever language the meeting uses or the earlier items "
                          "use (keep the word EMPTY as is).\n")
         self.assertNotIn("live meeting copilot", prompt)
@@ -6744,7 +6840,7 @@ class Live(unittest.TestCase):
         self.assertTrue(wait_for(lambda: (self.state() or {}).get("say")), self.log())
         self.assertEqual(self.log().count("note: prompt file not found or unreadable"), 1, self.log())
         a = [c for c in self.claude_calls() if is_assist(c)][0]["argv"]
-        self.assertEqual(a[a.index("--append-system-prompt") + 1], copilot.PROMPT_ASSIST + copilot.ASSIST_FORMAT)
+        self.assertEqual(a[a.index("--append-system-prompt") + 1], copilot.PROMPT_ASSIST + copilot.SAY_RULES + copilot.ASSIST_FORMAT)
 
     @unittest.skipIf(WIN, NO_FAKE_CLAUDE_WHY)
     def test_data_prompt_file_goes_to_claude_and_facts_still_show(self):
@@ -6761,7 +6857,7 @@ class Live(unittest.TestCase):
         self.assertTrue(prompt.startswith("MY DATA PROMPT. Search - search the user's notes in these folders"))
         self.assertIn("2027-03-31", self.state()["data"][0]["markdown"])
         s = [c for c in self.claude_calls() if is_assist(c)][0]["argv"]
-        self.assertEqual(s[s.index("--append-system-prompt") + 1], copilot.PROMPT_ASSIST + copilot.ASSIST_FORMAT,
+        self.assertEqual(s[s.index("--append-system-prompt") + 1], copilot.PROMPT_ASSIST + copilot.SAY_RULES + copilot.ASSIST_FORMAT,
                          "suggestions untouched")
         self.assertNotIn("note: data prompt file", self.log())
 

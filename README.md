@@ -2,7 +2,7 @@
 
 A live meeting copilot for macOS. While a meeting is recording in the [Muesli](https://github.com/Muesli-HQ/muesli) app, it reads Muesli's live transcript (read-only) and shows a local web page with:
 
-- **Say this / Ask this**: up to two short sentences or questions you could use right now. The ⤢ button on "Say this" makes it wide, above the other blocks, with bigger text (each browser remembers it). One card per subject: when the AI has a better way to say what a card already covers, the new text replaces that card (it moves to the top) instead of adding a second one.
+- **Say this / Ask this**: up to two short sentences or questions you could use right now. The ⤢ button on "Say this" makes it wide, above the other blocks, with bigger text (each browser remembers it). The cards of one question are one block with a soft background and a bar on the left, blue, then orange for the next question, then blue again; a card keeps its colour. You may be reading a card aloud, so it stays as it is: in the same question a new card comes only when it adds a point, and has only that point. A later question may use an earlier idea again. Only a wrong fact or number in a card is replaced (the corrected card comes on top of its own block).
 - **Corrections**: something said that looks wrong, contradicts an earlier statement, has an inconsistent number, or is a commitment with no owner or deadline.
 - **Goals**: you type the meeting's goals; they get checked off as the conversation covers them.
 - **Meeting doc** (optional): a Markdown file you prepared for the meeting (stories, numbers, answers to
@@ -376,7 +376,8 @@ What must stay:
 
 - Suggestions: the reply always comes back as JSON with the fields `say`, `ask`, `corrections` and
   `goals_covered` (Claude Code's `--json-schema`), so your text cannot break the parser. But if it
-  never asks for `say` and `ask`, those lists may stay empty.
+  never asks for `say` and `ask`, those lists may stay empty. The rules for the "Say this" cards (mark a new
+  question, only additions in the same one, `SAY_RULES` in `lib/copilot.py`) are always added after your text.
 - Fact search: the reply is free text. A reply that starts with `EMPTY` means "nothing found" and
   shows nothing; anything else shows as a fact. Keep telling the AI to answer exactly `EMPTY` when
   it has nothing, or every "I found nothing" shows up on the page. When your fact-search file places
@@ -670,6 +671,9 @@ How it works:
   second tap (only its own Allow, the first time). The bar goes away once a device microphone is on or the
   transcript catches up. The log says when a page asked, when a device microphone was turned on or off (device
   and page id), when its first audio came, and when the browser blocked it.
+- **The same speech from two microphones goes in once.** With the capture app, a phone or tablet and Muesli on
+  together, a line of 6 words or more whose words another one already brought in the last 3 minutes is left out
+  (never a line with a rule against AI help), so the AI does not answer the same question twice.
 - **Voices told apart by sound.** One microphone for the whole room hears everyone as one speaker. With
   `MEETING_COPILOT_OWN_SPEAKERS=1` (the default) the server gives each piece of speech a voice print (a 26 MB model,
   about 0.1 s per piece on one core, about 100-150 MB more memory while it records) and groups the pieces by voice:
