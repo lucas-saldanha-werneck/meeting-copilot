@@ -2983,9 +2983,11 @@ def same_say(a: str, b: str) -> bool:
 
 
 def words(text: str) -> list[str]:
-    """Keep signs, decimal points and symbols in words like -5%, $1.50, C++ and C#."""
+    """Keep signs, numeric separators and symbols in words like -5%, 10:30, $1.50, C++ and C#."""
     text = fold(text).replace("’", "'").replace("‘", "'").replace("−", "-")
-    return re.findall(r"[$€£]?[+-]?[^\W_]+(?:'[^\W_]+|(?<=\d)[.,]\d+)*[+#%]*|[-+%#$€£]", text)
+    text = re.sub(r"(?<=\d)–(?=\d)", "-", text)
+    text = re.sub(r"(?<=[^\W\d_])-(?=[^\W\d_])", " ", text)
+    return re.findall(r"[$€£]?[+-]?[^\W_]+(?:'[^\W_]+|(?<=\d)[.,/:-]\d+)*[+#%]*|[-+%#$€£]", text)
 
 
 def repeats(text: str, shown: list[str]) -> bool:
@@ -8564,7 +8566,9 @@ def add_lines(lines: list[dict], t: float) -> None:
     with E.lock:
         first = E.last_id == 0
         times = [f["spoken_at"] for f in lines if isinstance(f.get("spoken_at"), (int, float))]
-        backlog = len(times) > 1 and max(times) - min(times) > TWICE_NEAR_S
+        offsets = [f[k] for f in lines for k in ("start", "end") if isinstance(f.get(k), (int, float))]
+        backlog = len(lines) > 1 and any(max(clock) - min(clock) > TWICE_NEAR_S
+                                         for clock in (times, offsets) if clock)
         all_lines, lines = lines, []
         for f in all_lines:
             if backlog:

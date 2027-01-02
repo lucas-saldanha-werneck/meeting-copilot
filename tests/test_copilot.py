@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import io
 import http.server
+import itertools
 import json
 import math
 import os
@@ -357,7 +358,22 @@ class Logic(unittest.TestCase):
             copilot.apply_say([{"text": repeat, "replaces": "s1"}], 9.0)
             self.assertEqual([(d["text"], d["ts"]) for d in e.say], [(change, 4)])
 
-    SYMBOLS = (("5%", "-5%"), ("5", "-5"), ("5", "5%"), ("C", "C++"), ("C", "C#"), ("1.5", "15"), ("5", "$5"))
+    SYMBOLS = (("5%", "-5%"), ("5", "-5"), ("5", "5%"), ("C", "C++"), ("C", "C#"), ("1.5", "15"), ("5", "$5"),
+               ("3/4", "3 4"), ("10:30", "10 30"),
+               *itertools.combinations(("1-2", "1/2", "1.2", "1,2", "12", "1:2", "1 2"), 2))
+
+    def test_equivalent_ranges_and_hyphenated_words(self):
+        for a, b in (("1-2", "1–2"), ("end-to-end", "end to end")):
+            self.assertEqual(copilot.words(a), copilot.words(b))
+            first, second = (f"Can you confirm the final choice was {v}?" for v in (a, b))
+            for who in ("You", "Others"):
+                e, add, got = self.room()
+                add(who, first, 100)
+                add("Others" if who == "You" else "You", second, 101)
+                self.assertEqual(got(), [("Others", second if who == "You" else first)])
+                copilot.apply_say([first], 1)
+                copilot.apply_say([{"text": second, "replaces": "s1"}], 2)
+                self.assertEqual(e.say[0]["text"], first)
 
     def test_say_can_correct_a_symbol_or_go_back_to_an_earlier_fact(self):
         for a, b in (("five", "eight"), *self.SYMBOLS):
@@ -495,6 +511,19 @@ class Logic(unittest.TestCase):
                 add("Others", self.ASKED, t)
             self.assertEqual([x["spoken_at"] for x in batch], [t - 297, t - 177])
             self.assertCountEqual(got(), [("You", self.ASKED), ("Others", self.ASKED), ("Others", self.ASKED)])
+
+    def test_batch_span_with_missing_speech_times(self):
+        for start in (3, 4, 120):
+            for known in (False, True):
+                with self.subTest(start=start, known=known):
+                    e, _, got = self.room()
+                    batch = [dict(line(1, "You", 0, 3, self.ASKED), seen_at=200),
+                             dict(line(2, "Others", start, start + 3, self.ASKED), seen_at=200)]
+                    if known:
+                        batch[0]["spoken_at"] = 199
+                    copilot.add_lines(batch, 200)
+                    speakers = ["Others"] if start == 3 else ["You", "Others"]
+                    self.assertEqual(got(), [(who, self.ASKED) for who in speakers])
 
     def test_a_real_repeat_after_twelve_seconds_also_after_clear(self):
         for first, second in (("Others", "Others"), ("You", "Others"), ("Others", "You"), ("You", "You")):
