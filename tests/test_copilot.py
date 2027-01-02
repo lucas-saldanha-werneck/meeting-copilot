@@ -1351,8 +1351,6 @@ class SayNotes(unittest.TestCase):
     def test_indented_code_cannot_change_a_heading_or_end_front_matter(self):
         (self.folder / "garden.md").write_text(
             "\n---\n  ---\nZinnia SECRET1\n    ...\nZinnia SECRET2\n---\n"
-            "   # Private\n    # Public\nZinnia SECRET3\n\t# Public\nZinnia SECRET4\n"
-            "    Title\n===\nZinnia SECRET5\nTitle\n    ===\nZinnia SECRET6\n"
             "   # Zinnia\nVisible.\n    ## False title\nMore.", encoding="utf-8")
         (self.folder / "other.md").write_text("+++\n  +++\nZinnia SECRET7", encoding="utf-8")
         self.settle()
@@ -1361,6 +1359,15 @@ class SayNotes(unittest.TestCase):
         self.assertNotIn("SECRET", msg)
         self.assertEqual([title for title, _ in self.notes.files["garden.md"][1]], ["Zinnia"])
         self.assertEqual(self.notes.files["other.md"][1], [])
+
+    def test_nothing_after_a_private_heading_is_read(self):
+        for head in ("# Private", "   ## Privado", "> ## Private", "- # Private", "Private history\n---", "> Private\n> ===",
+                     "```\n# private\n```", "### Notas privadas"):
+            for rest in ("- Zinnia SECRET\n---\nZinnia SECRET", "    # Public\n\nZinnia SECRET", "# Public\nZinnia SECRET",
+                         "> Zinnia SECRET"):
+                got = list(copilot.saynotes.chunks(f"# Zinnia\nVisible.\n\n{head}\n{rest}"))
+                self.assertIn("Visible.", got[0][1], head)
+                self.assertNotIn("SECRET", str(got), (head, rest))
 
     def test_split_at_sentence_ends_or_omit_the_whole_sentence(self):
         first = "A" * 688 + "."
@@ -1375,9 +1382,8 @@ class SayNotes(unittest.TestCase):
     def test_allow_list_private_sections_and_markers(self):
         (self.folder / "record.md").write_text(
             "\ufeff---\nresult: MCP SECRET1\n---\n# MCP\nPublic <!-- SECRET2\n# bogus -->details.\n"
-            "## Some PRIVATE figures\nMCP SECRET3\n### Child\nSECRET4\n## Public\nMCP 41 crates.\n"
-            "# PrIvAdO\nMCP SECRET5\n## More\nMCP SECRET6\n# MCP again\n## NEW\n[00:10] Others: MCP 8 bins.\n"
-            "Private history\n================\nSECRET7\n", encoding="utf-8")
+            "A private MCP talk, 41 crates.\n# MCP again\n## NEW\n[00:10] Others: MCP 8 bins.\n"
+            "## Some PRIVATE figures\nMCP SECRET3\n### Child\nSECRET4\n## Public\nMCP SECRET5\n", encoding="utf-8")
         sub = self.folder / "sub"
         sub.mkdir()
         for p in (sub / "more.txt", self.root / "search.md", self.folder / ".hidden.md", self.folder / "a.csv"):
@@ -1386,7 +1392,7 @@ class SayNotes(unittest.TestCase):
         for seed in (True, False):
             msg = self.message("MCP details crates bins?", seed=seed)
             self.assertIn("Public details.", msg)
-            self.assertIn("MCP 41 crates.", msg)
+            self.assertIn("A private MCP talk, 41 crates.", msg)   # the word in a sentence hides nothing
             self.assertIn("[00:10] Others: MCP 8 bins.", msg)
             self.assertNotIn("SECRET", msg)
             self.assertEqual(msg.count("\n## NEW\n"), 1)

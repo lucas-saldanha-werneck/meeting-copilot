@@ -258,8 +258,8 @@ Every key:
 The copilot searches it locally as people speak and sends up to four matching passages to the suggestions AI.
 This folder is the whole allow-list. Search and priority folders never supply these passages.
 It reads up to 200 UTF-8 files (`.md`, `.markdown`, `.txt`, 4 MiB total), including file symlinks.
-It skips subfolders, hidden files, front matter, HTML comments and sections with “private” or “privado”
-in the heading. Keep sentences under 700 characters. Longer ones are skipped.
+It skips subfolders, hidden files, front matter and HTML comments. From a heading with “private” or “privado”
+on, the rest of that file stays out. Keep sentences under 700 characters. Longer ones are skipped.
 It checks every five seconds. Changed files drop out until two checks agree on size and modification time.
 Deleted or unreadable files drop out on the next check.
 
