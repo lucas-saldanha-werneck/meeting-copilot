@@ -1362,7 +1362,8 @@ class SayNotes(unittest.TestCase):
 
     def test_nothing_after_a_private_heading_is_read(self):
         for head in ("# Private", "   ## Privado", "> ## Private", "- # Private", "Private history\n---", "> Private\n> ===",
-                     "```\n# private\n```", "### Notas privadas"):
+                     "```\n# private\n```", "### Notas privadas", "1. ## Private", "2) # Private",
+                     "> 3. - ## Private", "- [ ] # Private"):
             for rest in ("- Zinnia SECRET\n---\nZinnia SECRET", "    # Public\n\nZinnia SECRET", "# Public\nZinnia SECRET",
                          "> Zinnia SECRET"):
                 got = list(copilot.saynotes.chunks(f"# Zinnia\nVisible.\n\n{head}\n{rest}"))

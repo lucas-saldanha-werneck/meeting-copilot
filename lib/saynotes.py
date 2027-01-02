@@ -28,7 +28,7 @@ def sections(text):
         lines = lines[end + 1:]
 
     for i, raw in enumerate(lines):
-        if PRIVATE.search(raw) and (re.match(r"[\s>*+-]*#", raw)
+        if PRIVATE.search(raw) and ("#" in raw   # whatever stands before it: a quote, a list, a number
                                     or i + 1 < len(lines) and re.fullmatch(r"[\s>]*(?:=+|-+)\s*", lines[i + 1])):
             lines = lines[:i]
             break
