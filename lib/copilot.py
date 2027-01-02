@@ -57,7 +57,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import factrank
 import tlscert
 
-__version__ = "0.43.0"
+__version__ = "0.43.1"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -1361,11 +1361,27 @@ The user reads the say cards aloud while talking. The cards on the screen are li
   other person asks something else (a follow-up question counts), or moves on. Give it even when "say" is empty, and write the say items for
   the new question only. Leave it out for the rest of a question that had only begun, for small talk ("thank
   you", "take your time"), and while the user is still answering.
+- The first say item of a question is the answer itself: direct and complete, good to say even if no other card
+  comes. It starts with what was asked, not with a side detail, a lead-in ("Sure, let me explain") or a comment on
+  the question, and it is never advice on how to answer (wrong: "I'd name a real project and its result"). A second
+  item only for a point that answer needs.
+- A question that stops halfway, so that you cannot tell yet what is asked: "say": []. Its rest comes in a moment,
+  and a guess would stay on the screen in place of the answer.
 - In the question being answered now, the (now) cards stay as they are. Give a say item only when it adds a point
-  that none of them has, and write ONLY the added point, as a short sentence to say right after them. Never
-  restate, sum up, reword or lead in with what they already say. Example: (now) "I'd protect quality on the
-  critical items and tell the client early." Wrong: "I'd protect quality, tell the client early, and sample the
-  rest." Right: "And I'd sample the rest of the batch." Nothing to add: "say": [].
+  that none of them has and that matters for what was asked, and write ONLY the added point, as a short sentence to
+  say right after them. Never restate, sum up, reword or lead in with what they already say. Example: (now) "I'd
+  protect quality on the critical items and tell the client early." Wrong: "I'd protect quality, tell the client
+  early, and sample the rest." Right: "And I'd sample the rest of the batch." Nothing to add: "say": [].
+- What the user says counts like a (now) card. While the user answers, never hand back what they said or are
+  saying, in any words, and do not comment on it or finish their sentence. Give an item only for an important part
+  of the question that they have left out, or when they are stuck or ask for help. Otherwise "say": [].
+- Facts about the user (what they did, use, have, decided, want or usually do; results, numbers, names) come only
+  from what the user said and from the meeting doc, the goals and the notes about the user. An earlier card is no
+  source. Never make one up, not even a likely one: the user would be stating it as true. This goes for every list.
+  A question on how something is, was or would be done ("how did you..." too): when you do not know how the user
+  did it, give the method and not their past: "I'd run both and compare" or "The safe way is to run both and
+  compare", not "I ran both" nor "I run both". A question on which thing the user did, used or has: when you do not
+  know, "say": [], as only the user can tell.
 - A later question may use an idea of an earlier one again when its answer needs it.
 - "replaces": "s3" only to correct a wrong fact or number in that card; the item is then the whole corrected
   sentence. Never to improve the wording.
@@ -1853,6 +1869,7 @@ class State:
         self.last_assist = 0.0
         self.last_data = 0.0
         self.assist_seen = 0              # last line the suggestions AI has seen
+        self.assist_sent = 0              # last line a round has sent to it (that round may still be running)
         self.assist_failed = False        # the last suggestions round failed or was dropped: ASSIST_S before the next
         self.data_seen = 0
         self.last_warning = 0.0
@@ -2837,8 +2854,15 @@ VOICES_NOTE = ('"Voice 1", "Voice 2"...: one microphone hears the whole room and
                'their sound (not names; the user is one of them, and a voice can be split or merged by mistake).')
 
 
-def fmt(fs: list[dict]) -> str:
-    return "\n".join(f"[{int(f['start'] // 60):02d}:{int(f['start'] % 60):02d}] {f['who']}: {f['text']}" for f in fs)
+def fmt(fs: list[dict], again: bool = False) -> str:
+    """again: mark the lines whose words the AI has read already (only where it still has them: see AGAIN_NOTE)."""
+    return "\n".join(f"[{int(f['start'] // 60):02d}:{int(f['start'] % 60):02d}] {f['who']}: {f['text']}"
+                     + (" (again)" if again and f.get("again") else "") for f in fs)
+
+
+AGAIN_NOTE = ('(A line with "(again)" has words you already got from a microphone, as "You" or a voice. The other person '
+              'said them, not the user. It is the same speech, not a new question: give say items only if no card '
+              'answers it yet.)')
 
 
 def recent(lines: list[dict], keep_s: float = WINDOW_S) -> list[dict]:
@@ -3404,7 +3428,9 @@ class AssistSession:
         late, new = split_late(recent([f for f in lines if f["id"] > self.sent_upto]), snap.get("fresh_after"))
         if late:
             parts.append(LATE_HEAD + "\n" + fmt(late))
-        parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
+        parts.append("## NEW\n" + (fmt(new, again=True) or "(nothing new)"))
+        if any(f.get("again") for f in new):
+            parts.append(AGAIN_NOTE)
         return "\n\n".join(parts), upto
 
     def cost_since(self, reported) -> tuple[float | None, float | None]:
@@ -3605,6 +3631,7 @@ def assist_round(queued: float | None = None) -> None:
         E.assist_failed = True   # until it answers: a failing AI is not called again within ASSIST_LINE_S
         lines = E.ai_lines()
         seen = E.assist_seen
+        E.assist_sent = max((f["id"] for f in lines), default=E.assist_sent)
         say_ids()
         # what Clear took off the page does not go to the AI either
         say_cards = say_lines()
@@ -8372,43 +8399,80 @@ def read_new_lines(con: sqlite3.Connection, meeting_id: int) -> None:
         add_lines(OWN.muesli_lines(lines, t), t)
 
 
-TWICE_S = 180      # how far back another microphone's line may already hold the same words
+TWICE_S = 180      # how far back another microphone's line may already hold the same words, when no time is known
+TWICE_NEAR_S = 15  # ... and how far apart the two were said, when it is known: later than that it was said again
 TWICE_WORDS = 6    # a shorter line ("Yes, of course, on Friday.") is never taken for a repeat
 
 
-def heard_twice(f: dict, lines: list[dict], t: float) -> bool:
-    """Does the list already hold this speech from another microphone (Muesli, the capture app, a phone or tablet)?
-    Two of them hear the same room and cut it in other places, so the times alone let some lines in twice, and the
-    AI then answers the same question again. By the words: most pairs of neighbours are in the other ones' lines. A
-    line with a rule against AI help always goes in (ai_rules reads the list)."""
-    def pairs(x: dict) -> list[tuple[str, str]]:
-        w = re.findall(r"\w+", str(x.get("text") or "").lower())
-        return list(zip(w, w[1:]))
-    mine = pairs(f)
+def word_pairs(f: dict) -> list[tuple[str, str]]:
+    w = re.findall(r"\w+", str(f.get("text") or "").lower())
+    return list(zip(w, w[1:]))
+
+
+def same_time(f: dict, x: dict, t: float) -> bool:
+    """Can two lines be the same speech by their times? By when they were said; by when the older one came (TWICE_S)
+    when that is not known for one of them."""
+    a, b = f.get("spoken_at"), x.get("spoken_at")
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(a - b) <= TWICE_NEAR_S
+    return t - (x.get("seen_at") or 0) <= TWICE_S
+
+
+def mostly_in(f: dict, lines: list[dict]) -> bool:
+    """Are most of the line's pairs of neighbour words in these lines? Never for a short line, nor for one with a
+    rule against AI help (ai_rules reads the list: such a line always goes in and always stays)."""
+    mine = word_pairs(f)
     if len(mine) < TWICE_WORDS - 1 or AI_RULE_RE.search(str(f.get("text") or "")):
         return False
-    src, held = f.get("src") or "muesli", set()
-    for x in reversed(lines):
+    held = {p for x in lines for p in word_pairs(x)}
+    return sum(p in held for p in mine) >= 0.75 * len(mine)
+
+
+def one_copy(f: dict, t: float) -> bool:
+    """Should the new line go in the list, or does the list hold this speech from another microphone (Muesli, the
+    capture app, a phone or tablet)? They hear the same room and cut it in other places, so the words tell.
+    The call sound ("Others") knows who spoke; a microphone in a room with a loudspeaker hears the others too and
+    calls them "You" or a voice. So the line of the call sound stays and the microphone's copy of it goes, whichever
+    came first. When the AI has read that copy already, the line gets "again" (see AGAIN_NOTE). Call with E.lock held."""
+    src = f.get("src") or "muesli"
+    near = []
+    for x in reversed(E.lines):
         if t - (x.get("seen_at") or 0) > TWICE_S:
             break
-        if (x.get("src") or "muesli") != src:
-            held.update(pairs(x))
-    return sum(p in held for p in mine) >= 0.75 * len(mine)
+        if same_time(f, x, t):
+            near.append(x)
+    others = [x for x in near if x["who"] == "Others"]
+    if f["who"] != "Others":
+        # the same microphone's own earlier words are no copy, the call sound of the same app is
+        return not mostly_in(f, [x for x in near if (x.get("src") or "muesli") != src] + others)
+    cleared = [x for x in near if id(x) in E.lines_cleared]   # what Clear took away does not come back
+    if mostly_in(f, [x for x in others if (x.get("src") or "muesli") != src] + cleared):
+        return False
+    mics = [x for x in near if x["who"] != "Others" and id(x) not in E.lines_cleared]
+    if mostly_in(f, mics):
+        mine = set(word_pairs(f))
+        f["again"] = any(x["id"] <= E.assist_sent and mine.intersection(word_pairs(x)) for x in mics)
+    gone = {id(x) for x in mics if mostly_in(x, [f, *others])}
+    if gone:
+        E.lines = [x for x in E.lines if id(x) not in gone]
+    return True
 
 
 def add_lines(lines: list[dict], t: float) -> None:
     """New transcript lines (Muesli's, or the own transcription's) go into the one list the AI reads. Each gets the
     next line id: Muesli's own id while only Muesli writes (its ids only grow), the next number after the last
-    line when the own transcription wrote in between. Speech another microphone already brought is left out."""
+    line when the own transcription wrote in between. Speech from two microphones stays once (one_copy)."""
     if not lines:
         return
     with E.lock:
         first = E.last_id == 0
-        all_lines, lines = lines, [f for f in lines if not heard_twice(f, E.lines, t)]
-        for f in lines:
-            f["id"] = max(E.last_id + 1, int(f.get("id") or 0))
-            E.last_id = f["id"]
-        E.lines.extend(lines)
+        all_lines, lines = lines, []
+        for f in all_lines:
+            if one_copy(f, t):
+                f["id"] = max(E.last_id + 1, int(f.get("id") or 0))
+                E.last_id = f["id"]
+                E.lines.append(f)
+                lines.append(f)
         E.metrics = compute_metrics(E.lines)
         said = [f for f in lines if isinstance(f.get("spoken_at"), (int, float))]
         if said:   # how late the newest line reached the copilot, for the page

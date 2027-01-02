@@ -379,6 +379,74 @@ class Logic(unittest.TestCase):
         ids = [f["id"] for f in e.lines]
         self.assertEqual(ids, sorted(set(ids)))
 
+    def room(self):
+        """A meeting with the capture app and a tablet in the room: add(who, text, second said, source, came after)."""
+        e = self.say_state()
+        quiet = unittest.mock.patch.object(copilot, "voice_lines")
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+        def add(who, text, at, src="native", lag=0.5):
+            copilot.add_lines([{"who": who, "text": text, "start": at - 3, "end": at, "spoken_at": at,
+                                "seen_at": at + lag, "src": src}], at + lag)
+        return e, add, lambda: [(f["who"], f["text"]) for f in e.lines]
+
+    ASKED = "When does the blue truck leave the harbour on Friday?"
+
+    def test_the_call_sound_says_who_spoke_whichever_microphone_came_first(self):
+        e, add, got = self.room()
+        add("Voice 1", self.ASKED, 100.0, "own")          # the tablet, then the Mac's microphone, then the call sound
+        add("You", self.ASKED, 100.2)
+        self.assertEqual(got(), [("Voice 1", self.ASKED)])
+        add("Others", self.ASKED, 100.1, lag=1.5)
+        self.assertEqual(got(), [("Others", self.ASKED)])
+        self.assertFalse(e.lines[0].get("again"))         # no round had sent the tablet's line
+        e, add, got = self.room()
+        add("Others", self.ASKED, 100.1)                  # the call sound first: the loudspeaker in the microphones
+        add("You", self.ASKED, 100.2)                     # is no speech of the user, in the same app too
+        add("Voice 1", self.ASKED, 100.0, "own", lag=1.5)
+        self.assertEqual(got(), [("Others", self.ASKED)])
+        add("You", "The blue truck leaves at seven, with all of the crates.", 104.0)
+        self.assertEqual(len(e.lines), 2)                 # the user's own answer goes in
+
+    def test_a_line_the_ai_read_as_the_users_comes_again_as_the_others(self):
+        e, add, got = self.room()
+        add("You", self.ASKED, 100.0)
+        e.assist_sent = e.last_id                         # its round is running
+        add("Others", "When does the blue truck leave", 99.0, lag=2.0)   # cut in two by the call sound:
+        self.assertEqual([w for w, _ in got()], ["You", "Others"])                   # the copy goes once it is all in
+        add("Others", "truck leave the harbour on Friday?", 100.0, lag=1.5)
+        self.assertEqual([w for w, _ in got()], ["Others", "Others"])
+        s = copilot.AssistSession()
+        s.sent_upto = 1
+        snap = {"lines": e.ai_lines(), "seen": 1, "shown": [], "ctx": "", "goals": "", "gsig": ("", [], None)}
+        s.goals_sent = snap["gsig"]
+        later = s._message(snap, False)[0]
+        self.assertIn("Others: truck leave the harbour on Friday? (again)", later)
+        self.assertIn(copilot.AGAIN_NOTE, later)
+        self.assertNotIn("(again)", s._message(snap, True)[0])   # a fresh process never read the copy
+
+    def test_a_question_asked_again_goes_in_again(self):
+        e, add, got = self.room()
+        for at in (100.0, 130.0):
+            add("Voice 1", self.ASKED, at, "own")
+            add("Others", self.ASKED, at, lag=1.0)
+            add("You", self.ASKED, at, lag=1.5)
+        self.assertEqual(got(), [("Others", self.ASKED)] * 2)
+
+    def test_one_copy_keeps_a_rule_against_ai_and_never_brings_back_a_cleared_line(self):
+        e, add, got = self.room()
+        rule = "Please avoid using external tools, including AI agents"
+        add("You", rule, 100.0)
+        add("Others", rule, 100.0, lag=1.0)
+        self.assertEqual(len(e.ai_rules()), 2)
+        add("You", self.ASKED, 110.0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            e.clear_screen()
+        n = len(e.lines)
+        add("Others", self.ASKED, 110.0, lag=1.0)
+        self.assertEqual((len(e.lines), e.ai_lines()), (n, []))
+
     def test_an_engine_clock_that_runs_ahead_is_held_to_now(self):
         self.assertEqual(copilot.heard_by(95.0, 99.0, 100.0), (95.0, 99.0))
         self.assertEqual(copilot.heard_by(220.0, 224.0, 100.0), (96.0, 100.0))
