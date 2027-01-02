@@ -55,9 +55,10 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import factrank
+import saynotes
 import tlscert
 
-__version__ = "0.43.1"
+__version__ = "0.44.0"
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "page.html"
@@ -866,6 +867,16 @@ class Settings:
             else:
                 self.credit = shutil.which(credit) or (local if os.access(local, os.X_OK) else None)
 
+        # Only this folder may supply facts to the say cards, independent of the fact search.
+        self.say_notes = None
+        folder = _expand(g("SAY_DIR"))
+        if folder:
+            try:
+                with os.scandir(folder):
+                    self.say_notes = saynotes.Notes(Path(folder), say_words)
+            except (OSError, ValueError):
+                self.notices.append(f"MEETING_COPILOT_SAY_DIR not found or unreadable, ignored: {folder}")
+
         # Optional: folders the AI may search for facts (your notes, a wiki, a docs folder).
         self.search_dirs: list[Path] = []
         for part in g("SEARCH_DIRS").split(os.pathsep):
@@ -1353,7 +1364,7 @@ Rules:
 
 # Closes every suggestions prompt, yours (MEETING_COPILOT_PROMPT_FILE) too: the page groups the say cards by question
 # and never changes one the user may be reading aloud, so the AI has to mark a new question and write only additions.
-SAY_RULES = """
+_SAY_RULES = """
 ## Say cards
 The user reads the say cards aloud while talking. The cards on the screen are listed with their ids, like [s3];
 "(now)" after the id = a card of the question being answered now.
@@ -1376,7 +1387,7 @@ The user reads the say cards aloud while talking. The cards on the screen are li
   saying, in any words, and do not comment on it or finish their sentence. Give an item only for an important part
   of the question that they have left out, or when they are stuck or ask for help. Otherwise "say": [].
 - Facts about the user (what they did, use, have, decided, want or usually do; results, numbers, names) come only
-  from what the user said and from the meeting doc, the goals and the notes about the user. An earlier card is no
+  from what the user said and from the meeting doc, the goals and the notes about the user{notes}. An earlier card is no
   source. Never make one up, not even a likely one: the user would be stating it as true. This goes for every list.
 - If a question needs unknown facts about the user or their past, give ONE outline to complete aloud in the
   meeting's language (max. 20 words), once per question, only before the user starts answering. Fill in known facts.
@@ -1387,6 +1398,12 @@ The user reads the say cards aloud while talking. The cards on the screen are li
 - "replaces": "s3" only to correct a wrong fact or number in that card; the item is then the whole corrected
   sentence. Never to improve the wording.
 """
+
+SAY_RULES = _SAY_RULES.format(notes="")
+SAY_RULES_WITH_NOTES = _SAY_RULES.format(notes=(
+    ", including YOUR USER'S NOTES FOR THIS.\n"
+    "  Prefer a real example there with exact names and numbers. Add no unstated result, audience, method or date.\n"
+    "  Use the outline only for facts missing from all sources"))
 
 PROMPT_DATA = """You are a silent fact assistant in the user's live meeting.
 "You" = the user. "Others" = the other people. You can:
@@ -1727,7 +1744,8 @@ def assist_system(images: bool, fmt: bool = False) -> str:
     """The suggestions system prompt: your prompt, the picture note, the say-card rules, the answer format, and last the firm
     language order (the last thing the AI reads, so earlier cards in another language do not win)."""
     base = personalize(S.prompt or PROMPT_ASSIST, language_last=False, tail_language=False)
-    return (base + (IMAGES_NOTE if images else "") + SAY_RULES + (ASSIST_FORMAT if fmt else "")
+    rules = SAY_RULES_WITH_NOTES if S.say_notes else SAY_RULES
+    return (base + (IMAGES_NOTE if images else "") + rules + (ASSIST_FORMAT if fmt else "")
             + (f"\n{language_text()}\n" if S.language else ""))
 
 
@@ -2901,7 +2919,7 @@ def split_late(new: list[dict], fresh_after: float | None) -> tuple[list[dict], 
     return late, [f for f in new if f not in late]
 
 
-def transcript(lines: list[dict], seen_until: int, fresh_after: float | None = None) -> str:
+def transcript(lines: list[dict], seen_until: int, fresh_after: float | None = None, notes: str = "") -> str:
     if not lines:
         return ""
     window = recent(lines)
@@ -2913,6 +2931,8 @@ def transcript(lines: list[dict], seen_until: int, fresh_after: float | None = N
         parts.append("## BEFORE (context)\n" + fmt(before))
     if late:
         parts.append(LATE_HEAD + "\n" + fmt(late))
+    if notes:
+        parts.append(notes)
     parts.append("## NEW\n" + (fmt(new) or "(nothing new)"))
     if any(f.get("possible_repeat") for f in window):
         parts.append(REPEAT_NOTE)
@@ -3255,6 +3275,7 @@ class AssistSession:
         self.started = 0.0
         self.seeded = False                  # has had its first message (goals + recent transcript)
         self.sent_upto = 0                   # last transcript line id it has seen
+        self.sent_notes: set[str] = set()    # exact rows, so an edit is new
         self.mics: list[dict] = []           # microphone lines in this process's messages, even if later removed
         self.goals_sent = None               # (objective, goal texts, doc signature) as it last saw them
         self.epoch = 0                       # E.clears of the context it was given (another one: stale)
@@ -3311,6 +3332,7 @@ class AssistSession:
         self.proc, self.events, self.stderr, self.owner, self.started = p, q, err, owner, _mono()
         self.prompt, self.model = prompt, model
         self.seeded, self.sent_upto, self.goals_sent, self.turns, self.tokens = False, 0, None, 0, 0
+        self.sent_notes.clear()
         self.mics = []
         self.clears_sent = 0
         self.cost_total = 0.0
@@ -3424,7 +3446,7 @@ class AssistSession:
             self._end(p, wait)
             print(f"{clock(now())} AI process closed ({why})", flush=True)
 
-    def _message(self, snap: dict, seed: bool) -> tuple[str, int]:
+    def _message(self, snap: dict, seed: bool, timing: dict | None = None) -> tuple[str, int]:
         """(message, last line id in it): the whole recent context when seeding, else only what is new."""
         lines = snap["lines"]
         upto = max((f["id"] for f in lines), default=self.sent_upto)
@@ -3433,9 +3455,18 @@ class AssistSession:
         # This message's lines become eligible only when the round succeeds and sent_upto advances.
         heard = [] if seed else [f for f in self.mics if f["id"] <= self.sent_upto]
         self.mics = heard + [f for f in window if f["who"] != "Others"]
+        self.pending_notes = []
+        notes = ""
+        if S.say_notes:
+            start = _mono()
+            self.pending_notes = matching_notes(snap, self.sent_notes)
+            if timing is not None:
+                timing.update(notes=len(self.pending_notes), notes_ms=round((_mono() - start) * 1000, 2))
+            if self.pending_notes:
+                notes = "\n".join([saynotes.HEAD, *self.pending_notes])
         if seed:
             return (f"{snap['ctx']}\n\n## ALREADY SHOWN\n" + ("\n".join(f"- {j}" for j in snap["shown"]) or "(nothing)")
-                    + lang_line() + "\n\n" + transcript(window, snap["seen"], snap.get("fresh_after"))), upto
+                    + lang_line() + "\n\n" + transcript(window, snap["seen"], snap.get("fresh_after"), notes)), upto
         parts = [now_line()]
         old, sig = tuple(self.goals_sent or ()), tuple(snap["gsig"] or ())
         if sig[:2] != old[:2]:
@@ -3453,6 +3484,8 @@ class AssistSession:
         if late:
             parts.append(LATE_HEAD + "\n" + fmt(late))
         again = {f["id"] for f in new if f["who"] == "Others" and covered(f, heard)}
+        if notes:
+            parts.append(notes)
         parts.append("## NEW\n" + (fmt(new, again) or "(nothing new)"))
         if again:
             parts.append(AGAIN_NOTE)
@@ -3526,7 +3559,7 @@ class AssistSession:
                     seed = not self.seeded
                     if seed:   # a Clear during this round: the process gets the old context, so it is stale after
                         self.epoch = snap.get("clears", self.epoch)
-                    msg, upto = self._message(snap, seed)
+                    msg, upto = self._message(snap, seed, timing)
                     send = [fr for fr in (frames or []) if seed or fr["id"] > frames_seen]
                     content = image_content(msg, send) if send else msg
                     gsig, turn = snap["gsig"], self.turns + 1
@@ -3593,6 +3626,7 @@ class AssistSession:
                     if self.proc is not p:
                         return None
                     self.seeded, self.sent_upto, self.goals_sent = True, max(upto, self.sent_upto), gsig
+                    self.sent_notes.update(self.pending_notes)
                     self.clears_sent = clears
                     self.turns = turn
                     u = res.get("usage") or {}
@@ -3701,8 +3735,7 @@ def assist_round(queued: float | None = None) -> None:
                 print(f"{clock(now())} assist: the AI answer was not JSON, dropped: {got['text'][:200]!r}", flush=True)
                 r = {}
         else:
-            msg = (f"{ctx}\n\n## ALREADY SHOWN\n" + ("\n".join(f"- {j}" for j in shown) or "(nothing)")
-                   + lang_line() + "\n\n" + transcript(lines, seen, snap["fresh_after"]))
+            msg, _ = AssistSession()._message(snap, True, timing)
             timing["sent"] = round(_mono() - timing["q"], 2)
             out = run_claude(assist_system(bool(frames)), msg, S.model,
                              schema=SCHEMA_ASSIST, images=frames, timing=timing)
@@ -3771,6 +3804,8 @@ def assist_round(queued: float | None = None) -> None:
             f"{', retried' if timing.get('attempts', 1) > 1 else ''})" if "turn" in timing else ""
     if S.remote:
         extra += " on the remote machine" if timing.get("where") == "remote" else " on this machine"
+    if "notes" in timing:
+        extra += f" notes={timing['notes']} in {timing['notes_ms']:g}ms"
     print(f"{clock(ts)} assist ok in {ts - t0:.1f}s (event to answer {done['total_s']:.1f}s"
           f"{', ' + str(len(used)) + ' image(s)' if used else ''}){extra}", flush=True)
 
@@ -3856,24 +3891,52 @@ please thanks know think remember need want tell said say get got let lets one
 fold, term_pattern, nfc, split_lines = factrank.fold, factrank.term_pattern, factrank.nfc, factrank.split_lines
 
 
+def fact_words(text: str, pattern: str = r"[^\W_]+"):
+    for w in re.findall(pattern, text):
+        t = fold(w)
+        if t in FACT_STOPWORDS or len(t) < 2 or (len(t) < 3 and not any(c.isdigit() for c in t)):
+            continue
+        yield t[:-1] if len(t) > 4 and t.endswith("s") and not t.isdigit() else t
+
 
 def fact_terms(texts: list[str], max_terms: int = FACT_MAX_TERMS) -> list[str]:
     """Search words from the conversation lines (newest line first): no stopwords, no accents, a final s
     cut (so "contratos" finds "contrato"), at least 3 letters or 2 with a digit, at most max_terms."""
     out: list[str] = []
     for text in texts:
-        for w in re.findall(r"[^\W_]+", text):
-            t = fold(w)
-            if t in FACT_STOPWORDS or len(t) < 2 or (len(t) < 3 and not any(c.isdigit() for c in t)):
-                continue
-            if len(t) > 4 and t.endswith("s") and not t.isdigit():
-                t = t[:-1]
+        for t in fact_words(text):
             if t not in out:
                 out.append(t)
             if len(out) >= max_terms:
                 return out
     return out
 
+
+SAY_FILLER = set("example experience project work worked working use used using give talk share some more "
+                 "exemplo experiencia projeto trabalho trabalhou trabalhei usar usou usei".split())
+
+
+def say_words(text: str):
+    return (t for t in fact_words(nfc(text), r"[^\W_]+(?:\+\+)?") if t not in SAY_FILLER)
+
+
+def matching_notes(snap: dict, sent: set[str]) -> list[str]:
+    """Keep the start of a split question even across rounds, but skip late arrivals and older topics."""
+    others, own = [], []
+    after = snap.get("fresh_after")
+    for f in reversed(recent(snap["lines"], 30)):
+        if after and f.get("spoken_at") and f["spoken_at"] < after:
+            continue
+        if f["who"] == "You":
+            if len(own) < 2:
+                own.append(f["text"][-300:])
+        else:
+            if others and f["text"].rstrip().endswith("?"):
+                break
+            others.append(f["text"][-500:])
+            if len(others) == 4:
+                break
+    return S.say_notes.search(" ".join(others), " ".join(own), sent)
 
 
 def find_rg() -> str | None:
@@ -10513,6 +10576,8 @@ def main(argv=None) -> None:
     signal.signal(signal.SIGTERM, _stop)
     if not S.keep_frames:
         FRAMES.clear_all()   # frames a crashed run left behind
+    if S.say_notes:
+        threading.Thread(target=S.say_notes.watch, daemon=True).start()
     threading.Thread(target=loop, args=(S.db,), daemon=True).start()
     threading.Thread(target=prep_loop, daemon=True).start()   # the meeting doc and the calendar
     FRAMES.drop(LOOK_MID)   # Look frames never outlive a run, KEEP_FRAMES or not

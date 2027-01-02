@@ -200,6 +200,7 @@ Every key:
 | `MEETING_COPILOT_CLAUDE` | `claude` on PATH | Path to the Claude Code CLI |
 | `MEETING_COPILOT_API_CREDIT` | `claude-credito` | Optional wrapper for the AI calls (`on` = this default name) ([api-credit](https://github.com/lucas-saldanha-werneck/api-credit)). When this command is installed (on PATH or in `~/.local/bin`), calls go through it: your plan's monthly API credit first, and the same call again on the subscription when the API refuses. Not installed: nothing changes. `off` never uses it |
 | `MEETING_COPILOT_MODEL` | `sonnet` | Model for suggestions (`MEETING_COPILOT_DATA_MODEL` for fact search) |
+| `MEETING_COPILOT_SAY_DIR` | empty | One folder of facts for say cards. Only put in this folder what you would say aloud. |
 | `MEETING_COPILOT_SEARCH_DIRS` | empty | Folders the AI may search for facts, separated by `:` |
 | `MEETING_COPILOT_PRIORITY_DIRS` | empty | Folders the fact search looks in first (past meetings), separated by `:`: their lines score 2 times more. One inside a search folder is searched with it; any other is searched on this Mac. Needs the fact search on (see [Meeting doc](#meeting-doc)) |
 | `MEETING_COPILOT_PREP_DIR` | empty | The folder of meeting docs (`.md`, `.markdown`, `.txt`, subfolders too); the page's ⚙ changes it (see [Meeting doc](#meeting-doc)) |
@@ -252,6 +253,13 @@ Every key:
 | `MEETING_COPILOT_DATA_PROMPT_FILE` | empty (the built-in prompt) | A text file that replaces the built-in fact-search prompt. See [Your own prompt](#your-own-prompt) |
 | `MEETING_COPILOT_OPEN_CMD` | `open` (macOS) or `xdg-open` | Command that opens the page. The URL is passed as one argument wherever `{url}` is (no quotes around it), or at the end, e.g. `open -g -a "Firefox"` |
 | `MEETING_COPILOT_DATA_DIR`, `_LOG`, `_PYTHON` | `~/.local/share/meeting-copilot`, its `meeting-copilot.log`, `python3` | Data folder, log file and Python used by `meeting-copilot` (environment only for `_LOG` and `_PYTHON`) |
+
+**Facts for say cards.** Set `MEETING_COPILOT_SAY_DIR` to a folder of short examples from your work.
+The copilot searches it locally as people speak and sends up to four matching passages to the suggestions AI.
+This folder is the whole allow-list. Search and priority folders never supply these passages.
+It reads up to 200 UTF-8 files (`.md`, `.markdown`, `.txt`, 4 MiB total), including file symlinks.
+It skips subfolders, hidden files, front matter, HTML comments and sections with “private” or “privado”
+in the heading. Changes are checked every five seconds.
 
 Example config:
 

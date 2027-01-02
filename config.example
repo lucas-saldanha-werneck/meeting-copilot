@@ -27,6 +27,11 @@
 #MEETING_COPILOT_MODEL=sonnet
 #MEETING_COPILOT_DATA_MODEL=sonnet
 
+# One folder for say cards. Only put in this folder what you would say aloud.
+# Matching passages go to the suggestions AI (.md, .markdown, .txt, including file
+# symlinks). Search and priority folders are separate. Empty turns this off.
+#MEETING_COPILOT_SAY_DIR=
+
 # Folders the AI may search for facts, separated by : (; on Windows). Empty: none.
 #MEETING_COPILOT_SEARCH_DIRS=
 # Folders the fact search looks in first, e.g. your past meetings' transcripts and notes,
